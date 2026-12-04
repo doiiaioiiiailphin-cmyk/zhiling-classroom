@@ -46,10 +46,13 @@ jobs:
           npm run build
 
       - name: Decode Release Keystore (when configured)
-        if: ${{ secrets.ZHILING_KEYSTORE_BASE64 != '' }}
         env:
           ZHILING_KEYSTORE_BASE64: ${{ secrets.ZHILING_KEYSTORE_BASE64 }}
         run: |
+          if [[ -z "${ZHILING_KEYSTORE_BASE64:-}" ]]; then
+            echo "未配置 Release Keystore，使用默认签名构建。"
+            exit 0
+          fi
           echo "$ZHILING_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/zhiling-android-release.jks"
           echo "ZHILING_KEYSTORE_PATH=$RUNNER_TEMP/zhiling-android-release.jks" >> "$GITHUB_ENV"
 
@@ -76,11 +79,15 @@ jobs:
           if-no-files-found: error
 
       - name: Sync Android APK to CNB Release (only when release keystore & CNB_TOKEN are configured)
-        if: ${{ secrets.CNB_TOKEN != '' && secrets.ZHILING_KEYSTORE_BASE64 != '' }}
         env:
           CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
           CNB_REPO: ${{ vars.CNB_REPO }}
+          ZHILING_KEYSTORE_BASE64: ${{ secrets.ZHILING_KEYSTORE_BASE64 }}
         run: |
+          if [[ -z "${CNB_TOKEN:-}" || -z "${CNB_REPO:-}" || -z "${ZHILING_KEYSTORE_BASE64:-}" ]]; then
+            echo "未配置完整 CNB_TOKEN/CNB_REPO/Keystore，跳过自动同步 CNB。"
+            exit 0
+          fi
           TAG="v$(node -p "require('./package.json').version")"
           python3 scripts/publish_cnb_release.py \
             --tag "$TAG" \
