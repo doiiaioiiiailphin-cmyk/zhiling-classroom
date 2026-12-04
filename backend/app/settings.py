@@ -10,7 +10,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from sqlalchemy import text
 
 from .db import Database, SettingsRow
-from .schemas import ASRModelsRequest, AppSettings, DesktopHotkeys, LLMProvider, iso_utc
+from .schemas import ASRModelsRequest, AppSettings, DesktopHotkeys, LLMProvider, QaSandboxSettings, iso_utc
 
 
 OPENCODE_FREE_PROVIDER_ID = "opencode-free-bridge"
@@ -185,6 +185,7 @@ def default_settings() -> AppSettings:
         "enableDualChannelSpeakerSplit": True,
         "globalHotwords": [],
         "desktopHotkeys": DesktopHotkeys().wire(),
+        "qaSandbox": QaSandboxSettings().wire(),
         "enableVadAutoPause": True,
         "autoSaveSession": True,
         "defaultExportFormat": "markdown",
@@ -280,6 +281,20 @@ class SettingsStore:
                 "bookmarkConfused": hotkeys.get("bookmarkConfused", default_hk["bookmarkConfused"]),
                 "toggleMiniOverlay": hotkeys.get("toggleMiniOverlay", default_hk["toggleMiniOverlay"]),
             }
+            default_sb = QaSandboxSettings().model_dump(mode="json", by_alias=True)
+            sb = payload.get("qaSandbox")
+            if not isinstance(sb, dict):
+                sb = {}
+            payload["qaSandbox"] = {
+                "enabled": bool(sb.get("enabled", default_sb["enabled"])),
+                "runtimeMode": sb.get("runtimeMode") if sb.get("runtimeMode") in {"auto", "local", "docker"} else default_sb["runtimeMode"],
+                "maxSteps": max(4, min(24, int(sb.get("maxSteps", default_sb["maxSteps"])))) if isinstance(sb.get("maxSteps", default_sb["maxSteps"]), int) else default_sb["maxSteps"],
+                "stepTimeoutSeconds": max(5, min(120, int(sb.get("stepTimeoutSeconds", default_sb["stepTimeoutSeconds"])))) if isinstance(sb.get("stepTimeoutSeconds", default_sb["stepTimeoutSeconds"]), int) else default_sb["stepTimeoutSeconds"],
+                "allowNetwork": bool(sb.get("allowNetwork", default_sb["allowNetwork"])),
+                "dockerImage": str(sb.get("dockerImage") or default_sb["dockerImage"])[:200],
+            }
+            payload.pop("flashcardStyle", None)
+            payload.pop("flashcard_style", None)
         settings = AppSettings.model_validate(payload)
         migrate_remove_opencode_defaults(settings)
         return settings

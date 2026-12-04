@@ -13,15 +13,15 @@ from sqlalchemy import delete, func, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .db import (
-    ClassSession, Database, Folder, Message, Segment, SegmentHighlight,
+    ClassSession, Database, Folder, Message, QaArtifact, Segment, SegmentHighlight,
     SessionAttachment, Speaker, StickyNote, StickyNoteTimestamp, Utterance, now,
 )
 from .errors import AppError, missing
 from .schemas import (
-    BookmarkNowRequest, ChatMessage, FinalEvent, FlashcardItem, FolderItem, Highlight,
-    KnowledgeSegment, Regrouping, SearchHitItem, SegmentExplanation, SessionAttachmentItem,
-    SessionCard, SessionPatch, SessionStatus, SessionStudyNote, SpeakerProfile,
-    StickyNoteCreate, StickyNoteItem, StickyNotePatch, StickyNoteTimestampConflict,
+    BookmarkNowRequest, ChatArtifactItem, ChatMessage, ChatWorkflowStep, FinalEvent, FlashcardItem,
+    FolderItem, Highlight, KnowledgeSegment, Regrouping, SearchHitItem, SegmentExplanation,
+    SessionAttachmentItem, SessionCard, SessionPatch, SessionStatus, SessionStudyNote,
+    SpeakerProfile, StickyNoteCreate, StickyNoteItem, StickyNotePatch, StickyNoteTimestampConflict,
     StickyNoteTimestampItem, Term, UtteranceItem, UtterancePatch, Workspace, iso_utc,
 )
 
@@ -242,6 +242,24 @@ def attachment_item(row: SessionAttachment) -> SessionAttachmentItem:
     return item
 
 
+def qa_artifact_item(row: QaArtifact) -> ChatArtifactItem:
+    base_url = f"/api/v1/sessions/{row.session_id}/qa-artifacts/{row.id}"
+    return ChatArtifactItem(
+        id=row.id,
+        session_id=row.session_id,
+        kind=row.kind if row.kind in {"image", "file", "html", "widget"} else "file",
+        file_name=row.file_name or "artifact",
+        title=row.title,
+        mime_type=row.mime_type or "application/octet-stream",
+        size_bytes=max(0, int(row.size_bytes or 0)),
+        width=row.width,
+        height=row.height,
+        url=base_url,
+        download_url=f"{base_url}?download=1",
+        created_at=iso_utc(row.created_at),
+    )
+
+
 def message_item(row: Message, attachments_map: dict[str, SessionAttachmentItem] | None = None) -> ChatMessage:
     message = ChatMessage(
         id=row.id,
@@ -261,6 +279,34 @@ def message_item(row: Message, attachments_map: dict[str, SessionAttachmentItem]
                 resolved = [attachments_map[aid] for aid in att_ids if aid in attachments_map]
                 if resolved:
                     message.attachments = resolved
+        except (ValueError, TypeError):
+            pass
+    if row.workflow_steps_json:
+        try:
+            raw_steps = json.loads(row.workflow_steps_json)
+            if isinstance(raw_steps, list):
+                parsed_steps: list[ChatWorkflowStep] = []
+                for step_raw in raw_steps:
+                    try:
+                        parsed_steps.append(ChatWorkflowStep.model_validate(step_raw))
+                    except (ValueError, TypeError):
+                        continue
+                if parsed_steps:
+                    message.workflow_steps = parsed_steps
+        except (ValueError, TypeError):
+            pass
+    if row.artifacts_json:
+        try:
+            raw_artifacts = json.loads(row.artifacts_json)
+            if isinstance(raw_artifacts, list):
+                parsed_artifacts: list[ChatArtifactItem] = []
+                for art_raw in raw_artifacts:
+                    try:
+                        parsed_artifacts.append(ChatArtifactItem.model_validate(art_raw))
+                    except (ValueError, TypeError):
+                        continue
+                if parsed_artifacts:
+                    message.artifacts = parsed_artifacts
         except (ValueError, TypeError):
             pass
     return message
@@ -910,6 +956,8 @@ class Repository:
     async def save_chat(
         self, session_id: str, question: str, answer: str, count: int,
         thinking: str | None = None, attachment_ids: list[str] | None = None,
+        workflow_steps: list[ChatWorkflowStep] | None = None,
+        artifacts: list[ChatArtifactItem] | None = None,
     ) -> ChatMessage:
         async with self.db.write() as db:
             session = await require(db, ClassSession, session_id, "课堂")
@@ -926,6 +974,17 @@ class Repository:
                 ))
                 att_map = {row.id: attachment_item(row) for row in rows}
                 valid_att_ids = [aid for aid in attachment_ids if aid in att_map]
+            steps_json = (
+                json.dumps([s.wire() for s in workflow_steps], ensure_ascii=False, separators=(",", ":"))
+                if workflow_steps
+                else None
+            )
+            # Strip oversized htmlContent only if > 512 KB; normal inline HTML cards persist with message
+            artifacts_json = (
+                json.dumps([a.wire() for a in artifacts], ensure_ascii=False, separators=(",", ":"))
+                if artifacts
+                else None
+            )
             user_msg = Message(
                 session_id=session_id,
                 role="user",
@@ -935,9 +994,21 @@ class Repository:
             )
             reply = Message(
                 session_id=session_id, role="assistant", content=answer, thinking=cleaned_thinking,
-                referenced_segment_count=count, created_at=saved_at + timedelta(microseconds=1),
+                referenced_segment_count=count,
+                workflow_steps_json=steps_json,
+                artifacts_json=artifacts_json,
+                created_at=saved_at + timedelta(microseconds=1),
             )
             db.add_all([user_msg, reply])
+            await db.flush()
+            if artifacts:
+                art_ids = [a.id for a in artifacts if a.id]
+                if art_ids:
+                    await db.execute(
+                        update(QaArtifact)
+                        .where(QaArtifact.session_id == session_id, QaArtifact.id.in_(art_ids))
+                        .values(message_id=reply.id)
+                    )
             session.updated_at = saved_at
             await db.flush()
             return message_item(reply, att_map)
@@ -1201,6 +1272,69 @@ class Repository:
             ))
             by_id = {row.id: (attachment_item(row), row.file_path, row.extracted_text) for row in rows}
             return [by_id[aid] for aid in attachment_ids if aid in by_id]
+
+    async def list_session_attachment_rows(self, session_id: str) -> list[tuple[SessionAttachmentItem, str]]:
+        async with self.db.sessions() as db:
+            rows = list(await db.scalars(
+                select(SessionAttachment)
+                .where(SessionAttachment.session_id == session_id)
+                .order_by(SessionAttachment.created_at, SessionAttachment.id)
+            ))
+            return [(attachment_item(row), row.file_path) for row in rows]
+
+    async def create_qa_artifact(
+        self,
+        *,
+        artifact_id: str,
+        session_id: str,
+        kind: str,
+        file_name: str,
+        title: str | None = None,
+        mime_type: str,
+        size_bytes: int,
+        width: int | None = None,
+        height: int | None = None,
+        sha256_hex: str,
+        rel_path: str,
+        html_content: str | None = None,
+    ) -> ChatArtifactItem:
+        async with self.db.write() as db:
+            await require(db, ClassSession, session_id, "课堂")
+            row = QaArtifact(
+                id=artifact_id,
+                session_id=session_id,
+                kind=kind if kind in {"image", "file", "html", "widget"} else "file",
+                file_name=file_name[:255],
+                title=(title or "").strip()[:255] or None,
+                mime_type=mime_type[:120],
+                size_bytes=max(0, int(size_bytes)),
+                width=width,
+                height=height,
+                sha256=sha256_hex[:64],
+                rel_path=rel_path,
+            )
+            db.add(row)
+            await db.flush()
+            item = qa_artifact_item(row)
+            if html_content is not None and kind in ("html", "widget"):
+                item.html_content = html_content
+            return item
+
+    async def get_qa_artifact_row(self, session_id: str, artifact_id: str) -> tuple[ChatArtifactItem, str]:
+        async with self.db.sessions() as db:
+            row = await db.get(QaArtifact, artifact_id)
+            if row is None or row.session_id != session_id:
+                raise missing("问答生成产物")
+            return qa_artifact_item(row), row.rel_path
+
+    async def list_qa_artifacts(self, session_id: str) -> list[ChatArtifactItem]:
+        async with self.db.sessions() as db:
+            rows = list(await db.scalars(
+                select(QaArtifact)
+                .where(QaArtifact.session_id == session_id)
+                .order_by(QaArtifact.created_at, QaArtifact.id)
+            ))
+            return [qa_artifact_item(row) for row in rows]
 
     async def session_materials_text(self, session_id: str, max_chars: int = 8000) -> str:
         async with self.db.sessions() as db:

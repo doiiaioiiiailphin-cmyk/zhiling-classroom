@@ -233,6 +233,55 @@ export interface AudioImportProgress {
   percent: number;
 }
 
+export interface ChatWorkflowStep {
+  id: string;
+  index: number;
+  title: string;
+  toolName: string;
+  status: 'running' | 'done' | 'error';
+  commandPreview?: string;
+  outputPreview?: string;
+  exitCode?: number;
+  durationMs?: number;
+}
+
+export interface ChatArtifactItem {
+  id: string;
+  sessionId: string;
+  kind: 'image' | 'file' | 'html' | 'widget';
+  fileName: string;
+  title?: string;
+  mimeType: string;
+  sizeBytes: number;
+  width?: number;
+  height?: number;
+  url: string;
+  downloadUrl: string;
+  htmlContent?: string;
+  createdAt: string;
+}
+
+export interface QaSandboxSettings {
+  enabled: boolean;
+  runtimeMode: 'auto' | 'local' | 'docker';
+  maxSteps: number;
+  stepTimeoutSeconds: number;
+  allowNetwork: boolean;
+  dockerImage: string;
+}
+
+export interface QaSandboxRuntimeStatus {
+  ready: boolean;
+  activeBackend: 'local' | 'docker' | 'unavailable';
+  pythonExecutable: string;
+  pythonVersion: string;
+  installedPackages: string[];
+  dockerAvailable: boolean;
+  managedAddonInstalled: boolean;
+  managedAddonSizeBytes: number;
+  libreofficeAvailable: boolean;
+}
+
 export interface ChatMessage {
   id: string;
   clientKey?: string;
@@ -245,6 +294,8 @@ export interface ChatMessage {
   isThinking?: boolean;
   referencedSegmentCount?: number;
   attachments?: SessionAttachmentItem[];
+  workflowSteps?: ChatWorkflowStep[];
+  artifacts?: ChatArtifactItem[];
   createdAt: string;
 }
 
@@ -400,6 +451,7 @@ export interface AppSettings {
   enableDualChannelSpeakerSplit: boolean;
   globalHotwords: string[];
   desktopHotkeys: DesktopHotkeys;
+  qaSandbox?: QaSandboxSettings;
   enableVadAutoPause: boolean;
   autoSaveSession: boolean;
   defaultExportFormat: 'markdown' | 'docx' | 'txt';

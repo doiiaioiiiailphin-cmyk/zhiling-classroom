@@ -8,13 +8,16 @@ import type {
   AppSettings,
   AsrProviderConfig,
   AudioImportProgress,
+  ChatArtifactItem,
   ChatMessage,
+  ChatWorkflowStep,
   ClassSessionCard,
   FlashcardItem,
   FolderItem,
   KnowledgeSegment,
   LLMProviderConfig,
   NativeAudioDevices,
+  QaSandboxRuntimeStatus,
   SearchHitItem,
   SegmentDetailedExplanation,
   SessionAttachmentItem,
@@ -31,7 +34,7 @@ import type {
 } from '../types/domain';
 import { reconcileNoteDraftTimestamps } from '../utils/stickyNoteTimestamps';
 
-const STORAGE_KEY = 'zhiling_class_demo_state_v1';
+const STORAGE_KEY = 'zhiling_class_demo_state_v5';
 
 interface MockDatabase {
   folders: FolderItem[];
@@ -136,6 +139,14 @@ function buildDefaultSettings(): AppSettings {
       bookmarkConfused: 'Alt+Shift+B',
       toggleMiniOverlay: 'Alt+Shift+O',
     },
+    qaSandbox: {
+      enabled: true,
+      runtimeMode: 'auto',
+      maxSteps: 16,
+      stepTimeoutSeconds: 30,
+      allowNetwork: false,
+      dockerImage: 'python:3.12-slim',
+    },
     enableVadAutoPause: true,
     autoSaveSession: true,
     defaultExportFormat: 'markdown',
@@ -161,7 +172,7 @@ function createInitialMockDb(): MockDatabase {
       status: 'paused',
       durationSeconds: 2685,
       speakerCount: 2,
-      segmentCount: 3,
+      segmentCount: 6,
       createdAt: '2026-11-14T14:00:00Z',
       updatedAt: '2026-11-14T14:45:00Z',
     },
@@ -363,23 +374,185 @@ function createInitialMockDb(): MockDatabase {
               '多头设计相当于在注意力层内部构建了并行的多通道特征提取器，避免了单一 Softmax 权重平均化导致的语义相互掩盖。',
           },
         },
+        {
+          id: 'seg-4',
+          sessionId: 'session-dl-attention',
+          orderIndex: 4,
+          topicTitle: '正弦余弦位置编码与序列顺序建模',
+          utterances: [
+            {
+              id: 'utt-106',
+              speakerId: 'spk-1',
+              speakerLabel: '周教授（主讲）',
+              timestampText: '23:45',
+              startTimeMs: 1425000,
+              endTimeMs: 1468000,
+              rawText:
+                '因为自注意力本身对词序是不敏感的，所以我们必须把正弦余弦构造的位置编码加到词嵌入向量上，让模型分辨前后顺序与相对距离。',
+              refinedText:
+                '由于纯自注意力算子天然具备置换等变性，模型自身无法感知词元先后顺序，因此 Transformer 引入正余弦绝对位置编码并与词嵌入相加，利用不同频率的周期波长编码相对偏移关系。',
+              isRefined: true,
+            },
+          ],
+          highlights: [
+            {
+              id: 'hl-401',
+              term: '位置编码',
+              explanation: '向无序的自注意力输入注入词元索引或相对距离信息的周期向量。',
+            },
+          ],
+          detailedExplanation: {
+            title: '为什么自注意力需要正余弦位置编码',
+            corePoints: [
+              '置换不变陷阱：打乱输入顺序后，不带位置信息的自注意力仅产生同序置换输出。',
+              '线性偏移性质：正余弦公式使任意固定距离 k 的平移可表示为二维旋转矩阵。',
+            ],
+            elaboration: '多频正余弦波长叠加构成了近似二进制时钟的连续坐标表达，兼顾精确近邻区分与长程外推。',
+          },
+        },
+        {
+          id: 'seg-5',
+          sessionId: 'session-dl-attention',
+          orderIndex: 5,
+          topicTitle: '残差连接与 LayerNorm 训练稳定性',
+          utterances: [
+            {
+              id: 'utt-107',
+              speakerId: 'spk-1',
+              speakerLabel: '周教授（主讲）',
+              timestampText: '31:20',
+              startTimeMs: 1880000,
+              endTimeMs: 1930000,
+              rawText:
+                '把多个编解码块堆得很深的时候，每个子层外部都要加上跳跃连接和层归一化，而且现在大模型普遍把层归一化放到子层前面，训练更稳。',
+              refinedText:
+                '堆叠深层 Transformer 块时，每个子层外侧都需要配合残差跳跃连接与层归一化（LayerNorm）；现代架构多采用 Pre-LN 布局，保障梯度沿恒等路径顺畅回流。',
+              isRefined: true,
+            },
+          ],
+          highlights: [
+            {
+              id: 'hl-501',
+              term: 'LayerNorm',
+              explanation: '在单条样本的特征维度内部统计均值与方差的归一化方法，适合变长序列。',
+            },
+          ],
+          detailedExplanation: {
+            title: 'Pre-LN vs Post-LN 与残差主干',
+            corePoints: [
+              '梯度直通：残差连接为深层反向传播提供无阻尼恒等通道。',
+              '独立于批次：LayerNorm 不依赖 Batch 统计量，适配动态句长序列。',
+            ],
+            elaboration: 'Pre-LN 虽然使残差主干保持范数逐层叠加，但几乎免去了早期复杂的学习率 Warmup 调参风险。',
+          },
+        },
+        {
+          id: 'seg-6',
+          sessionId: 'session-dl-attention',
+          orderIndex: 6,
+          topicTitle: '逐位前馈网络与复杂度权衡',
+          utterances: [
+            {
+              id: 'utt-108',
+              speakerId: 'spk-1',
+              speakerLabel: '周教授（主讲）',
+              timestampText: '39:05',
+              startTimeMs: 2345000,
+              endTimeMs: 2390000,
+              rawText:
+                '最后经过逐位置前馈神经网络做一次升维非线性变换，整个模块就能端到端训练；不过要注意序列长度 n 很大时注意力的复杂度是 n 平方。',
+              refinedText:
+                '注意力汇总上下文之后，各位置独立经过两层逐位前馈网络完成通道升维与非线性重映射；工程落地时还需关注长序列下自注意力矩阵 O(n²) 复杂度带来的显存瓶颈。',
+              isRefined: true,
+            },
+          ],
+          highlights: [
+            {
+              id: 'hl-601',
+              term: '前馈网络',
+              explanation: '独立作用于每个 Token 表示向量上的两层 MLP，承担事实检索与通道变换功能。',
+            },
+          ],
+          detailedExplanation: {
+            title: 'FFN 分工与 O(n²) 显存边界',
+            corePoints: [
+              '职责分工：Attention 负责跨位置交互，FFN 负责单位置深度特征变换。',
+              '长上下文瓶颈：序列长度翻倍时，注意力权重矩阵显存开销扩大四倍。',
+            ],
+            elaboration: '理解 n² 复杂度有助于后续掌握 FlashAttention 分块降显存与 KV-Cache 推理加速原理。',
+          },
+        },
       ],
       messages: [
         {
           id: 'msg-1',
           sessionId: 'session-dl-attention',
           role: 'user',
-          content: '请帮我总结一下刚才老师讲的为什么要除以根号 d_k？',
+          content: '请帮我总结一下刚才老师讲的为什么要除以根号 d_k？并用图表和交互面板直观演示一下。',
           createdAt: '2026-11-14T14:12:00Z',
         },
         {
           id: 'msg-2',
           sessionId: 'session-dl-attention',
           role: 'assistant',
-          referencedSegmentCount: 3,
+          referencedSegmentCount: 6,
+          workflowSteps: [
+            {
+              id: 'mock-step-1',
+              index: 1,
+              title: '读取课堂转写与公式上下文',
+              toolName: 'read_file',
+              status: 'done',
+              commandPreview: 'read_file(inputs/transcript.json)',
+              outputPreview: '已载入 6 个知识点段落与核心公式推导 [08:40]。',
+              exitCode: 0,
+              durationMs: 42,
+            },
+            {
+              id: 'mock-step-2',
+              index: 2,
+              title: '运行 Python 计算梯度对比并导出课件',
+              toolName: 'run_python',
+              status: 'done',
+              commandPreview: "import pptx, math\n# 生成课程复习课件 outputs/attention_review.pptx",
+              outputPreview: 'exit_code=0, generated outputs/attention_review.pptx',
+              exitCode: 0,
+              durationMs: 680,
+            },
+          ],
+          artifacts: [
+            {
+              id: 'mock-art-pptx-1',
+              sessionId: 'session-dl-attention',
+              kind: 'file',
+              fileName: 'attention_review.pptx',
+              title: 'Transformer 注意力机制复习课件',
+              mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+              sizeBytes: 42680,
+              url: 'mock://file/attention_review.pptx',
+              downloadUrl: 'mock://file/attention_review.pptx',
+              createdAt: '2026-11-14T14:12:03Z',
+            },
+          ],
           content:
-            '结合本堂课第 2 段周教授的讲解与问答，除以 √d_k 的核心原因如下：\n1. 控制点积方差：当 Q 和 K 分量均值为 0、方差为 1 时，二者点积的方差会放大为 d_k。\n2. 防止 Softmax 饱和：当维度 d_k 较大（如 64 或 128）时，未缩放的点积数值差距极大，会使 Softmax 输出趋近于 0 或 1 的极值饱和区。\n3. 保障梯度回传：除以 √d_k 能将方差重新标准化为 1，让梯度保持在平滑有效区间，确保训练稳定收敛。',
+            `结合本堂课周教授的讲解 [08:40]，除以 $\\sqrt{d_k}$ 的核心原因如下：\n\n1. **控制点积方差**：当 $Q$、$K$ 分量均值为 $0$、方差为 $1$ 时，未缩放的点积方差会放大为 $d_k$。\n2. **稳定 Softmax 梯度**：除以 $\\sqrt{d_k}$ 可把点积方差重新拉回 $1$，避免权重落入梯度趋零的饱和区。\n\n\`\`\`genui\n${DEMO_GENUI_CHARTS_JSON}\n\`\`\`\n\n拖动下方控制器中的**滑块**或切换控制选项，可直接观察自定义矢量仪表的角度与缩放因子 $\\sqrt{d_k}$ 实时变化：\n\n\`\`\`genui\n${DEMO_GENUI_CONTROLS_AND_GAUGE_JSON}\n\`\`\`\n\n\`\`\`python\nimport math, torch\nscores = torch.matmul(Q, K.transpose(-2, -1)) / math.sqrt(d_k)\nweights = torch.softmax(scores, dim=-1)\n\`\`\``,
           createdAt: '2026-11-14T14:12:03Z',
+        },
+        {
+          id: 'msg-3',
+          sessionId: 'session-dl-attention',
+          role: 'user',
+          content: '顺便给我一段可直接运行预览和查看源码的 HTML 网页代码示例吧。',
+          createdAt: '2026-11-14T14:13:00Z',
+        },
+        {
+          id: 'msg-4',
+          sessionId: 'session-dl-attention',
+          role: 'assistant',
+          referencedSegmentCount: 6,
+          content:
+            `下面是一段独立自包含的 HTML 演示代码，默认直接为你展示渲染效果，右上角可一键切回源码：\n\n\`\`\`html\n${DEMO_INTERACTIVE_HTML}\n\`\`\``,
+          createdAt: '2026-11-14T14:13:05Z',
         },
       ],
     },
@@ -492,6 +665,307 @@ function createInitialMockDb(): MockDatabase {
     settings: buildDefaultSettings(),
   };
 }
+
+const FALLBACK_CHART_PNG =
+  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+
+function makeMockScalingChartUrl(): string {
+  if (typeof document === 'undefined') return FALLBACK_CHART_PNG;
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = 640;
+    canvas.height = 360;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return FALLBACK_CHART_PNG;
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, 640, 360);
+    ctx.strokeStyle = '#ECEEF2';
+    ctx.lineWidth = 1;
+    for (let y = 70; y <= 290; y += 55) {
+      ctx.beginPath();
+      ctx.moveTo(72, y);
+      ctx.lineTo(600, y);
+      ctx.stroke();
+    }
+    ctx.strokeStyle = '#646A73';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(72, 56);
+    ctx.lineTo(72, 295);
+    ctx.lineTo(605, 295);
+    ctx.stroke();
+    ctx.fillStyle = '#1F2329';
+    ctx.font = 'bold 16px sans-serif';
+    ctx.fillText('Scaled Dot-Product Variance Comparison (d_k = 16 -> 512)', 84, 34);
+
+    // Unscaled linear growth curve
+    ctx.strokeStyle = '#D83931';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    for (let i = 0; i <= 10; i++) {
+      const x = 80 + i * 50;
+      const y = 290 - i * 21;
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+
+    // Scaled constant variance = 1.0
+    ctx.strokeStyle = '#1456F0';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    for (let i = 0; i <= 10; i++) {
+      const x = 80 + i * 50;
+      const y = 264;
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+
+    ctx.fillStyle = '#D83931';
+    ctx.fillRect(410, 68, 16, 4);
+    ctx.fillStyle = '#1F2329';
+    ctx.font = '13px sans-serif';
+    ctx.fillText('Unscaled Var = d_k', 434, 74);
+
+    ctx.fillStyle = '#1456F0';
+    ctx.fillRect(410, 92, 16, 4);
+    ctx.fillStyle = '#1F2329';
+    ctx.fillText('Scaled (/ sqrt(d_k)) Var = 1', 434, 98);
+    return canvas.toDataURL('image/png');
+  } catch {
+    return FALLBACK_CHART_PNG;
+  }
+}
+
+const DEMO_SCALING_CHART_URL = makeMockChartPngDataUrlSafe();
+function makeMockChartPngDataUrlSafe(): string {
+  return makeMockScalingChartUrl();
+}
+
+const DEMO_GENUI_CHARTS_JSON = JSON.stringify(
+  {
+    version: '1.0',
+    root: {
+      type: 'grid',
+      columns: 2,
+      gap: 'lg',
+      children: [
+        {
+          type: 'chart',
+          chartType: 'line',
+          title: '梯度稳定性趋势',
+          xKey: 'step',
+          height: 210,
+          series: [{ key: 'grad', label: '梯度幅值', color: '#4B9BFF' }],
+          data: [
+            { step: 'd=16', grad: 14 },
+            { step: 'd=32', grad: 28 },
+            { step: 'd=64', grad: 48 },
+            { step: 'd=128', grad: 58 },
+          ],
+        },
+        {
+          type: 'chart',
+          chartType: 'bar',
+          title: '各注意力头权重均值',
+          xKey: 'head',
+          height: 210,
+          series: [{ key: 'score', label: '激活占比', color: '#4B9BFF' }],
+          data: [
+            { head: 'Head 1', score: 34 },
+            { head: 'Head 2', score: 52 },
+            { head: 'Head 3', score: 24 },
+            { head: 'Head 4', score: 45 },
+          ],
+        },
+      ],
+    },
+  },
+  null,
+  2
+);
+
+const DEMO_GENUI_CONTROLS_AND_GAUGE_JSON = JSON.stringify(
+  {
+    version: '1.0',
+    state: {
+      dk: 32,
+      scalingOn: true,
+      heads: '4',
+      causalMask: true,
+      normMode: 'pre-ln',
+    },
+    root: {
+      type: 'stack',
+      gap: 'lg',
+      children: [
+        {
+          type: 'card',
+          padding: 'md',
+          children: [
+            {
+              type: 'custom-svg',
+              viewBox: '0 0 320 192',
+              ariaLabel: '注意力缩放维度仪表盘',
+              svg: `<svg viewBox="0 0 320 192" width="300" height="180" xmlns="http://www.w3.org/2000/svg">
+  <path d="M 56 152 A 104 104 0 0 1 264 152" fill="none" stroke="#E5E7EB" stroke-width="16" stroke-linecap="round" />
+  <path d="M 56 152 A 104 104 0 0 1 264 152" fill="none" stroke="#4B9BFF" stroke-width="16" stroke-linecap="round" stroke-dasharray="326.73" stroke-dashoffset="{{round(326.73 * (1 - clamp(dk / 128, 0, 1)), 2)}}" />
+  <g stroke="#9CA3AF" stroke-width="2.2" stroke-linecap="round">
+    <line x1="160" y1="68" x2="160" y2="77" transform="rotate(-90 160 152)" />
+    <line x1="160" y1="68" x2="160" y2="77" transform="rotate(-67.5 160 152)" />
+    <line x1="160" y1="68" x2="160" y2="77" transform="rotate(-45 160 152)" />
+    <line x1="160" y1="68" x2="160" y2="77" transform="rotate(-22.5 160 152)" />
+    <line x1="160" y1="68" x2="160" y2="77" transform="rotate(0 160 152)" />
+    <line x1="160" y1="68" x2="160" y2="77" transform="rotate(22.5 160 152)" />
+    <line x1="160" y1="68" x2="160" y2="77" transform="rotate(45 160 152)" />
+    <line x1="160" y1="68" x2="160" y2="77" transform="rotate(67.5 160 152)" />
+    <line x1="160" y1="68" x2="160" y2="77" transform="rotate(90 160 152)" />
+  </g>
+  <text x="160" y="124" text-anchor="middle" font-size="38" font-weight="700" fill="#111827">{{dk}}</text>
+  <line x1="160" y1="152" x2="160" y2="76" stroke="#111827" stroke-width="3.2" stroke-linecap="round" transform="rotate({{round(-90 + 180 * clamp(dk / 128, 0, 1), 1)}} 160 152)" />
+  <circle cx="160" cy="152" r="7" fill="#111827" />
+  <text x="160" y="180" text-anchor="middle" font-size="14" fill="#6B7280">维度 d_k</text>
+</svg>`,
+            },
+            {
+              type: 'slider',
+              label: '向量维度',
+              bind: 'dk',
+              min: 0,
+              max: 128,
+              step: 1,
+            },
+            { type: 'divider' },
+            {
+              type: 'segmented',
+              label: '注意力头数',
+              bind: 'heads',
+              options: [
+                { value: '1', label: '单头' },
+                { value: '4', label: '4 头' },
+                { value: '8', label: '8 头' },
+              ],
+            },
+            {
+              type: 'switch',
+              label: '启用 √d_k 缩放',
+              bind: 'scalingOn',
+            },
+            {
+              type: 'checkbox',
+              label: '应用因果遮挡掩码',
+              bind: 'causalMask',
+            },
+            {
+              type: 'select',
+              label: '归一化策略',
+              bind: 'normMode',
+              options: [
+                { value: 'pre-ln', label: 'Pre-LN（前置归一化）' },
+                { value: 'post-ln', label: 'Post-LN（后置归一化）' },
+              ],
+            },
+            {
+              type: 'stack',
+              direction: 'horizontal',
+              gap: 'sm',
+              wrap: true,
+              children: [
+                {
+                  type: 'button',
+                  label: '追问公式细节',
+                  variant: 'primary',
+                  icon: 'sparkles',
+                  action: {
+                    type: 'sendPrompt',
+                    prompt: '当多头注意力设不同维度时，总体参数量和计算复杂度是否改变？',
+                  },
+                },
+                {
+                  type: 'button',
+                  label: '重置参数',
+                  variant: 'secondary',
+                  action: { type: 'reset' },
+                },
+              ],
+            },
+          ],
+        },
+        {
+          type: 'icon-grid',
+          columns: 5,
+          items: [
+            { name: 'cpu', label: '矩阵并行' },
+            { name: 'gauge', label: '梯度稳定' },
+            { name: 'sparkles', label: '多头解耦' },
+            { name: 'clock', label: '位置编码' },
+            { name: 'book-open', label: '课堂精讲' },
+          ],
+        },
+      ],
+    },
+  },
+  null,
+  2
+);
+
+const DEMO_INTERACTIVE_HTML = `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; padding: 14px; background: #fafbff; color: #1f2329; }
+  .card { background: #fff; border: 1px solid #e5e6eb; border-radius: 12px; padding: 14px; }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+  .pill { background: #ebf2ff; color: #1456f0; padding: 2px 10px; border-radius: 999px; font-weight: 600; font-size: 13px; }
+  input[type=range] { width: 100%; accent-color: #1456f0; }
+  .bars { display: flex; gap: 8px; align-items: flex-end; height: 96px; margin-top: 12px; padding: 8px; background: #f7f8fa; border-radius: 8px; }
+  .bar-wrap { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 4px; height: 100%; justify-content: flex-end; }
+  .bar { width: 100%; max-width: 56px; border-radius: 6px 6px 0 0; background: linear-gradient(180deg, #3370ff, #1456f0); transition: height 0.2s ease; }
+  .lbl { font-size: 11px; color: #4e5969; font-variant-numeric: tabular-nums; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="row">
+      <strong style="font-size:14px;">Softmax 温度与 √d_k 缩放交互演示</strong>
+      <span class="pill" id="dk-badge">d_k = 64 (÷ 8.0)</span>
+    </div>
+    <input id="dk-slider" type="range" min="1" max="256" value="64" />
+    <div class="bars" id="bars"></div>
+  </div>
+  <script>
+    var logits = [3.2, 2.0, 1.1, 0.4];
+    var labels = ["Token Q", "Token K", "Token V", "Pad"];
+    function render(dk) {
+      var scale = Math.sqrt(dk);
+      document.getElementById("dk-badge").textContent = "d_k = " + dk + " (÷ " + scale.toFixed(1) + ")";
+      var scaled = logits.map(function(v){ return v * Math.sqrt(64) / scale; });
+      var mx = Math.max.apply(null, scaled);
+      var exps = scaled.map(function(v){ return Math.exp(v - mx); });
+      var sum = exps.reduce(function(a,b){ return a+b; }, 0);
+      var container = document.getElementById("bars");
+      container.innerHTML = "";
+      exps.forEach(function(e, i){
+        var p = e / sum;
+        var w = document.createElement("div");
+        w.className = "bar-wrap";
+        var b = document.createElement("div");
+        b.className = "bar";
+        b.style.height = Math.max(8, Math.round(p * 74)) + "px";
+        var l = document.createElement("div");
+        l.className = "lbl";
+        l.textContent = labels[i] + " " + Math.round(p * 100) + "%";
+        w.appendChild(b); w.appendChild(l);
+        container.appendChild(w);
+      });
+    }
+    document.getElementById("dk-slider").addEventListener("input", function(e){ render(Number(e.target.value)); });
+    render(64);
+  </script>
+</body>
+</html>`;
 
 function loadDb(): MockDatabase {
   try {
@@ -792,16 +1266,230 @@ export const mockAdapter = {
     sessionId: string,
     content: string,
     callbacks?: {
+      signal?: AbortSignal;
       onThinkingDelta?: (delta: string) => void;
       onContentDelta?: (delta: string) => void;
+      onWorkflowStep?: (step: ChatWorkflowStep) => void;
+      onArtifact?: (artifact: ChatArtifactItem) => void;
     }
   ): Promise<ChatMessage> {
-    const reply = await mockAdapter.sendChatMessage(sessionId, content);
-    if (reply.thinking) {
-      callbacks?.onThinkingDelta?.(reply.thinking);
+    const db = loadDb();
+    const ws = db.workspaces[sessionId];
+    if (!ws) throw new Error('未找到课堂上下文');
+
+    const delay = (ms: number) =>
+      new Promise<void>((resolve, reject) => {
+        if (callbacks?.signal?.aborted) {
+          reject(new DOMException('Aborted', 'AbortError'));
+          return;
+        }
+        const timer = window.setTimeout(resolve, ms);
+        callbacks?.signal?.addEventListener(
+          'abort',
+          () => {
+            window.clearTimeout(timer);
+            reject(new DOMException('Aborted', 'AbortError'));
+          },
+          { once: true }
+        );
+      });
+
+    const thinking = `正在检索本堂课 ${ws.segments.length} 段转写记录，围绕「${content.slice(0, 40)}」组织分析...`;
+    callbacks?.onThinkingDelta?.(thinking);
+    await delay(140);
+
+    const lowerContent = content.toLowerCase();
+    if (content.includes('安全测试') || lowerContent.includes('xss')) {
+      const probeHtml = `<!doctype html>
+<html>
+<head><meta charset="utf-8"><style>body{font-family:sans-serif;padding:12px;font-size:13px;color:#1f2329;} .row{padding:4px 0;} .ok{color:#008744;font-weight:600;}</style></head>
+<body>
+  <div style="font-weight:600;margin-bottom:6px;">隔离策略自检结果：</div>
+  <div id="probe-log">运行检测中...</div>
+  <script>
+    (function(){
+      var lines = [];
+      function add(label, status){
+        lines.push('<div class="row">' + label + ': <span class="ok">' + status + '</span></div>');
+      }
+      try {
+        var x = window.parent.document.title;
+        add('parent.document', 'LEAKED: ' + x);
+      } catch (e) {
+        add('parent.document', 'BLOCKED (' + e.name + ')');
+      }
+      try {
+        var pv = window.parent.pywebview;
+        add('parent.pywebview', pv ? 'LEAKED' : 'BLOCKED (inaccessible)');
+      } catch (e) {
+        add('parent.pywebview', 'BLOCKED (' + e.name + ')');
+      }
+      try {
+        var ck = document.cookie;
+        add('document.cookie', 'OPAQUE/EMPTY (' + ck.length + ')');
+      } catch (e) {
+        add('document.cookie', 'BLOCKED (' + e.name + ')');
+      }
+      fetch('/api/v1/settings').then(function(){
+        add('fetch(/api/v1/settings)', 'UNEXPECTED_OK');
+        document.getElementById('probe-log').innerHTML = lines.join('');
+      }).catch(function(err){
+        add('fetch(/api/v1/settings)', 'BLOCKED (' + (err && err.name ? err.name : 'Error') + ')');
+        document.getElementById('probe-log').innerHTML = lines.join('');
+      });
+    })();
+  </script>
+</body>
+</html>`;
+
+      const secContent = `已完成安全防护自检，请查看以下三项验证结果：\n\n1. 外部追踪图片拦截测试：\n![外链追踪像素](https://evil.example.test/leak?secret=1)\n\n2. 危险脚本链接中和测试：[恶意脚本链接](javascript:alert(1))\n\n3. 隔离预览探针：\n\n\`\`\`html\n${probeHtml}\n\`\`\``;
+      callbacks?.onContentDelta?.(secContent);
+      const userMsg: ChatMessage = {
+        id: `msg-user-${Date.now()}`,
+        sessionId,
+        role: 'user',
+        content,
+        createdAt: new Date().toISOString(),
+      };
+      const reply: ChatMessage = {
+        id: `msg-ai-${Date.now() + 1}`,
+        sessionId,
+        role: 'assistant',
+        referencedSegmentCount: ws.segments.length,
+        thinking,
+        content: secContent,
+        createdAt: new Date().toISOString(),
+      };
+      ws.messages.push(userMsg, reply);
+      saveDb(db);
+      return reply;
     }
-    callbacks?.onContentDelta?.(reply.content);
+
+    const step1Id = `mock-step-${Date.now()}-1`;
+    const step2Id = `mock-step-${Date.now()}-2`;
+    const s1Run: ChatWorkflowStep = {
+      id: step1Id,
+      index: 1,
+      title: '查看工作区 inputs/manifest.json',
+      toolName: 'list_files',
+      status: 'running',
+      commandPreview: 'list_files(inputs)',
+    };
+    callbacks?.onWorkflowStep?.(s1Run);
+    await delay(280);
+    const s1Done: ChatWorkflowStep = {
+      ...s1Run,
+      status: 'done',
+      outputPreview: 'inputs/transcript.json\ninputs/highlights.json\noutputs/',
+      exitCode: 0,
+      durationMs: 38,
+    };
+    callbacks?.onWorkflowStep?.(s1Done);
+
+    const s2Run: ChatWorkflowStep = {
+      id: step2Id,
+      index: 2,
+      title: '运行 Python 生成分析图与课件',
+      toolName: 'run_python',
+      status: 'running',
+      commandPreview: `import pptx, matplotlib.pyplot as plt\n# 生成课程摘要 PPT 与对比图表`,
+    };
+    callbacks?.onWorkflowStep?.(s2Run);
+    await delay(420);
+
+    const chartArt: ChatArtifactItem = {
+      id: `mock-img-${Date.now()}`,
+      sessionId,
+      kind: 'image',
+      fileName: 'analysis_chart.png',
+      title: '课堂核心机制对比图',
+      mimeType: 'image/png',
+      sizeBytes: 28410,
+      width: 640,
+      height: 360,
+      url: DEMO_SCALING_CHART_URL,
+      downloadUrl: DEMO_SCALING_CHART_URL,
+      createdAt: new Date().toISOString(),
+    };
+    const pptxArt: ChatArtifactItem = {
+      id: `mock-pptx-${Date.now() + 1}`,
+      sessionId,
+      kind: 'file',
+      fileName: 'classroom_summary.pptx',
+      title: '课堂精编演示文稿',
+      mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+      sizeBytes: 45200,
+      url: 'mock://file/classroom_summary.pptx',
+      downloadUrl: 'mock://file/classroom_summary.pptx',
+      createdAt: new Date().toISOString(),
+    };
+    callbacks?.onArtifact?.(chartArt);
+    callbacks?.onArtifact?.(pptxArt);
+
+    const s2Done: ChatWorkflowStep = {
+      ...s2Run,
+      status: 'done',
+      outputPreview: 'exit_code=0\nGENERATED: outputs/analysis_chart.png, outputs/classroom_summary.pptx',
+      exitCode: 0,
+      durationMs: 320,
+    };
+    callbacks?.onWorkflowStep?.(s2Done);
+
+    const finalContent = `已结合本堂课 **${ws.segments.length}** 个知识点完成分析并生成图表与课件：\n\n\`\`\`genui\n${DEMO_GENUI_CHARTS_JSON}\n\`\`\`\n\n![课堂核心机制对比图](${chartArt.url})\n\n如需单独查看交互式网页源码效果，也可切换右上角「源码 / 预览」按钮：\n\n\`\`\`html\n${DEMO_INTERACTIVE_HTML}\n\`\`\``;
+    callbacks?.onContentDelta?.(finalContent);
+
+    const userMsg: ChatMessage = {
+      id: `msg-user-${Date.now()}`,
+      sessionId,
+      role: 'user',
+      content,
+      createdAt: new Date().toISOString(),
+    };
+    const reply: ChatMessage = {
+      id: `msg-ai-${Date.now() + 1}`,
+      sessionId,
+      role: 'assistant',
+      referencedSegmentCount: ws.segments.length,
+      thinking,
+      workflowSteps: [s1Done, s2Done],
+      artifacts: [chartArt, pptxArt],
+      content: finalContent,
+      createdAt: new Date().toISOString(),
+    };
+    ws.messages.push(userMsg, reply);
+    saveDb(db);
     return reply;
+  },
+
+  async getQaSandboxStatus(): Promise<QaSandboxRuntimeStatus> {
+    const installed = localStorage.getItem('zhiling_mock_sandbox_installed') !== '0';
+    return {
+      ready: installed,
+      activeBackend: installed ? 'local' : 'unavailable',
+      pythonExecutable: installed ? 'python3.12 (sandbox venv)' : '',
+      pythonVersion: installed ? '3.12' : '',
+      installedPackages: installed
+        ? ['python-pptx', 'python-docx', 'openpyxl', 'pypdf', 'matplotlib', 'Pillow', 'pandas']
+        : [],
+      dockerAvailable: false,
+      managedAddonInstalled: installed,
+      managedAddonSizeBytes: 52_400_000,
+      libreofficeAvailable: false,
+    };
+  },
+
+  async streamDownloadQaSandbox(
+    onProgress?: (progress: Aec3DownloadProgress) => void
+  ): Promise<boolean> {
+    onProgress?.({ stage: 'connecting', downloadedBytes: 10, totalBytes: 100, percent: 10 });
+    await new Promise((r) => window.setTimeout(r, 120));
+    onProgress?.({ stage: 'downloading', downloadedBytes: 60, totalBytes: 100, percent: 60 });
+    await new Promise((r) => window.setTimeout(r, 140));
+    onProgress?.({ stage: 'verifying', downloadedBytes: 95, totalBytes: 100, percent: 95 });
+    await new Promise((r) => window.setTimeout(r, 100));
+    localStorage.setItem('zhiling_mock_sandbox_installed', '1');
+    onProgress?.({ stage: 'ready', downloadedBytes: 100, totalBytes: 100, percent: 100 });
+    return true;
   },
 
   async getSettings(): Promise<AppSettings> {

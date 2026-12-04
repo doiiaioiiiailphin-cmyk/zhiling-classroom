@@ -1,7 +1,9 @@
 from collections.abc import AsyncIterator
 import json
 import logging
+from pathlib import Path
 from typing import Annotated, Literal
+from urllib.parse import quote
 
 from fastapi import APIRouter, Body, Depends, Request, Response, WebSocket
 from fastapi.responses import StreamingResponse
@@ -14,12 +16,13 @@ from .repository import Repository
 from .schemas import (
     ASRModelsRequest, Aec3AddonStatus, AppSettings, BookmarkNowRequest, CaptureScreenRequest, ChatMessage, ChatRequest,
     Data, FlashcardItem, FolderCreate, FolderItem, FolderRename, LLMModelsRequest,
-    NativeAudioDevices, SearchHitItem, SegmentExplanation, SessionAttachmentItem, SessionCard, SessionCreate,
-    SessionExportRequest, SessionPatch, SpeakerRename, StickyNoteBatchOpenPatch, StickyNoteCreate,
-    StickyNoteItem, StickyNotePatch, UpdateApplyResult, UpdateCheckResult,
+    NativeAudioDevices, QaSandboxRuntimeStatus, SearchHitItem, SegmentExplanation, SessionAttachmentItem,
+    SessionCard, SessionCreate, SessionExportRequest, SessionPatch, SpeakerRename, StickyNoteBatchOpenPatch,
+    StickyNoteCreate, StickyNoteItem, StickyNotePatch, UpdateApplyResult, UpdateCheckResult,
     UtteranceBatchDeleteRequest, UtteranceDeleteResult, UtteranceItem, UtterancePatch, Workspace,
 )
 from .services.exporter import export_session_document
+from .services.sandbox import SAFE_INLINE_IMAGE_MIMES
 from .settings import same_asr_connection
 
 logger = logging.getLogger(__name__)
@@ -128,6 +131,30 @@ async def chat(sessionId: str, body: ChatRequest, request: Request) -> Data[Chat
 async def chat_stream(sessionId: str, body: ChatRequest, request: Request) -> StreamingResponse:
     events = await request.app.state.ai.chat_stream(sessionId, body.content, body.attachment_ids)
     return StreamingResponse(sse_encode(events), media_type="text/event-stream", headers=SSE_HEADERS)
+
+
+@router.post("/sessions/{sessionId}/chat/cancel", status_code=204)
+async def cancel_chat_stream(sessionId: str, request: Request) -> Response:
+    request.app.state.ai.cancel_chat(sessionId)
+    return Response(status_code=204)
+
+
+@router.get("/sessions/{sessionId}/qa-artifacts/{artifactId}")
+async def get_qa_artifact(
+    sessionId: str, artifactId: str, request: Request, download: bool = False,
+) -> Response:
+    meta, data = await request.app.state.sandbox.read_artifact(sessionId, artifactId, request.app.state.repo)
+    base_mime = (meta.mime_type or "application/octet-stream").split(";")[0].strip().lower()
+    headers = {
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "private, max-age=3600",
+    }
+    if download or base_mime not in SAFE_INLINE_IMAGE_MIMES:
+        ext = Path(meta.file_name).suffix.lower() or ".bin"
+        encoded = quote(meta.file_name, safe="")
+        headers["Content-Disposition"] = f"attachment; filename=\"artifact{ext}\"; filename*=UTF-8''{encoded}"
+        headers["Content-Security-Policy"] = "sandbox"
+    return Response(content=data, media_type=meta.mime_type, headers=headers)
 
 
 @router.post("/sessions/{sessionId}/notes/stream")
@@ -289,11 +316,21 @@ async def capture_screen(
 
 @router.get("/sessions/{sessionId}/attachments/{attachmentId}/raw")
 async def get_attachment_raw(sessionId: str, attachmentId: str, request: Request) -> Response:
-    data, mime_type, _ = await request.app.state.attachments.read_raw(sessionId, attachmentId)
+    data, mime_type, file_name = await request.app.state.attachments.read_raw(sessionId, attachmentId)
+    base_mime = (mime_type or "application/octet-stream").split(";")[0].strip().lower()
+    headers = {
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "private, max-age=86400",
+    }
+    if base_mime not in SAFE_INLINE_IMAGE_MIMES:
+        ext = Path(file_name).suffix.lower() or ".bin"
+        encoded = quote(file_name, safe="")
+        headers["Content-Disposition"] = f"attachment; filename=\"attachment{ext}\"; filename*=UTF-8''{encoded}"
+        headers["Content-Security-Policy"] = "sandbox"
     return Response(
         content=data,
         media_type=mime_type,
-        headers={"Cache-Control": "private, max-age=86400"},
+        headers=headers,
     )
 
 
@@ -444,6 +481,19 @@ async def get_aec3_wasm(request: Request) -> Response:
         media_type="application/wasm",
         headers={"Cache-Control": "no-store"},
     )
+
+
+@router.get("/addons/qa-sandbox")
+async def get_qa_sandbox_addon(request: Request, response: Response) -> Data[QaSandboxRuntimeStatus]:
+    response.headers["Cache-Control"] = "no-store"
+    settings = await request.app.state.settings.get()
+    return Data(data=request.app.state.sandbox.status(settings.qa_sandbox))
+
+
+@router.post("/addons/qa-sandbox/download/stream")
+async def download_qa_sandbox_addon(request: Request) -> StreamingResponse:
+    events = request.app.state.sandbox.addon.download_stream()
+    return StreamingResponse(sse_encode(events), media_type="text/event-stream", headers=SSE_HEADERS)
 
 
 @router.get("/audio/devices")

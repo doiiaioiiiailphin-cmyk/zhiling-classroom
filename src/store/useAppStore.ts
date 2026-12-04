@@ -4,6 +4,7 @@ let nextTranscriptFocusSeq = 0;
 let nextChatDraftPrefillSeq = 0;
 let nextAudioSeekSeq = 0;
 let nextStickyNoteJumpSeq = 0;
+let activeChatAbortController: AbortController | null = null;
 import { AddonDownloadCancelled, api, ApiRequestError, IS_MOCK_MODE } from '../services/api';
 import { classroomSocket } from '../services/classroomSocket';
 import {
@@ -19,13 +20,16 @@ import type {
   Aec3DownloadProgress,
   AppSettings,
   AudioImportProgress,
+  ChatArtifactItem,
   ChatMessage,
+  ChatWorkflowStep,
   ClassSessionCard,
   ClassroomServerEvent,
   FlashcardItem,
   FolderItem,
   KnowledgeSegment,
   OpenCodeDownloadProgress,
+  QaSandboxRuntimeStatus,
   SearchHitItem,
   SegmentDetailedExplanation,
   SessionAttachmentItem,
@@ -141,6 +145,23 @@ function normalizeSettings(raw: AppSettings): AppSettings {
         toggleMiniOverlay: raw.desktopHotkeys?.toggleMiniOverlay || defaults.toggleMiniOverlay,
       };
     })(),
+    qaSandbox: {
+      enabled: raw.qaSandbox?.enabled ?? true,
+      runtimeMode:
+        raw.qaSandbox?.runtimeMode === 'local' || raw.qaSandbox?.runtimeMode === 'docker'
+          ? raw.qaSandbox.runtimeMode
+          : 'auto',
+      maxSteps:
+        typeof raw.qaSandbox?.maxSteps === 'number'
+          ? Math.max(4, Math.min(24, Math.round(raw.qaSandbox.maxSteps)))
+          : 16,
+      stepTimeoutSeconds:
+        typeof raw.qaSandbox?.stepTimeoutSeconds === 'number'
+          ? Math.max(5, Math.min(120, Math.round(raw.qaSandbox.stepTimeoutSeconds)))
+          : 30,
+      allowNetwork: Boolean(raw.qaSandbox?.allowNetwork),
+      dockerImage: raw.qaSandbox?.dockerImage || 'python:3.12-slim',
+    },
   };
 }
 
@@ -295,6 +316,9 @@ interface AppStoreState {
   };
   aec3Downloading: boolean;
   aec3DownloadProgress: Aec3DownloadProgress | null;
+  qaSandboxStatus: QaSandboxRuntimeStatus | null;
+  qaSandboxDownloading: boolean;
+  qaSandboxDownloadProgress: Aec3DownloadProgress | null;
   appUpdate: AppUpdateState;
 
   // Actions
@@ -308,6 +332,8 @@ interface AppStoreState {
   confirmAddonDownload: () => Promise<void>;
   closeAddonDownload: () => void;
   refreshAec3AddonStatus: () => Promise<Aec3AddonStatus>;
+  refreshQaSandboxStatus: () => Promise<QaSandboxRuntimeStatus>;
+  installQaSandboxRuntime: () => Promise<void>;
   requestToggleWebrtcAec3: (enabled: boolean) => Promise<void>;
   confirmDownloadAec3Modal: () => Promise<void>;
   skipAec3ModalAndProceed: () => Promise<void>;
@@ -348,6 +374,7 @@ interface AppStoreState {
     content: string,
     attachments?: SessionAttachmentItem[]
   ) => Promise<void>;
+  stopChatGeneration: () => void;
 
   openNotesExportModal: (
     sessionId?: string,
@@ -739,6 +766,9 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     aec3Modal: { open: false, mode: 'enable-setting' },
     aec3Downloading: false,
     aec3DownloadProgress: null,
+    qaSandboxStatus: null,
+    qaSandboxDownloading: false,
+    qaSandboxDownloadProgress: null,
     appUpdate: {
       status: 'idle',
       popupVisible: false,
@@ -752,16 +782,17 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     initialize: async () => {
       set({ isLoadingHome: true });
       try {
-        const [folders, sessions, rawSettings, aec3Addon] = await Promise.all([
+        const [folders, sessions, rawSettings, aec3Addon, qaSandboxStatus] = await Promise.all([
           api.listFolders(),
           api.listSessions(),
           api.getSettings(),
           api
             .getAec3AddonStatus()
             .catch((): Aec3AddonStatus => ({ installed: false, version: '0.3.0', sizeBytes: 309218 })),
+          api.getQaSandboxStatus().catch(() => null),
         ]);
         const settings = normalizeSettings(rawSettings);
-        set({ folders, sessions, settings, aec3Addon, isLoadingHome: false });
+        set({ folders, sessions, settings, aec3Addon, qaSandboxStatus, isLoadingHome: false });
         try {
           const savedSessionId = window.sessionStorage.getItem('zhiling_active_classroom_id');
           if (savedSessionId && sessions.some((s) => s.id === savedSessionId)) {
@@ -908,6 +939,43 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         showNotice(
           'error',
           err instanceof Error ? err.message : '下载 WebRTC AEC3 组件失败'
+        );
+      }
+    },
+
+    refreshQaSandboxStatus: async () => {
+      const status = await api.getQaSandboxStatus();
+      set({ qaSandboxStatus: status });
+      return status;
+    },
+
+    installQaSandboxRuntime: async () => {
+      if (get().qaSandboxDownloading) return;
+      set({
+        qaSandboxDownloading: true,
+        qaSandboxDownloadProgress: {
+          stage: 'connecting',
+          downloadedBytes: 0,
+          totalBytes: 100,
+          percent: 5,
+        },
+      });
+      try {
+        await api.streamDownloadQaSandbox((progress) => {
+          set({ qaSandboxDownloadProgress: progress });
+        });
+        const fresh = await api.getQaSandboxStatus();
+        set({
+          qaSandboxStatus: fresh,
+          qaSandboxDownloading: false,
+          qaSandboxDownloadProgress: null,
+        });
+        showNotice('info', '沙盒文档与绘图运行时已就绪');
+      } catch (err) {
+        set({ qaSandboxDownloading: false, qaSandboxDownloadProgress: null });
+        showNotice(
+          'error',
+          err instanceof Error ? err.message : '安装沙盒运行时失败，请检查网络或配置 Docker'
         );
       }
     },
@@ -1353,10 +1421,42 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       return enrichedDetail;
     },
 
+    stopChatGeneration: () => {
+      const session = get().activeSession;
+      if (activeChatAbortController) {
+        activeChatAbortController.abort();
+        activeChatAbortController = null;
+      }
+      if (session) {
+        void api.cancelChatStream(session.id).catch(() => undefined);
+      }
+      set((state) => ({
+        isSendingChat: false,
+        messages: state.messages.map((m) =>
+          m.isStreaming
+            ? {
+                ...m,
+                isStreaming: false,
+                isThinking: false,
+                content: m.content.trim()
+                  ? `${m.content.trimEnd()}\n\n> 已手动停止生成。`
+                  : '已手动停止当前生成。',
+                workflowSteps: m.workflowSteps?.map((s) =>
+                  s.status === 'running' ? { ...s, status: 'done' as const } : s
+                ),
+              }
+            : m
+        ),
+      }));
+    },
+
     sendChatQuestion: async (content, attachments) => {
       const session = get().activeSession;
       const trimmed = content.trim();
       if (!session || !trimmed || get().isSendingChat) return;
+
+      const controller = new AbortController();
+      activeChatAbortController = controller;
 
       const nowIso = new Date().toISOString();
       const startedAt = performance.now();
@@ -1380,6 +1480,8 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         role: 'assistant',
         content: '',
         thinking: '',
+        workflowSteps: [],
+        artifacts: [],
         isStreaming: true,
         isThinking: true,
         createdAt: nowIso,
@@ -1395,6 +1497,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       try {
         const aiReply = await api.streamChatMessage(session.id, trimmed, {
           attachmentIds,
+          signal: controller.signal,
           onThinkingDelta: (delta) => {
             streamedThinking += delta;
             set((state) => {
@@ -1409,6 +1512,44 @@ export const useAppStore = create<AppStoreState>((set, get) => {
                       }
                     : m
                 ),
+              };
+            });
+          },
+          onWorkflowStep: (step: ChatWorkflowStep) => {
+            set((state) => {
+              if (state.activeSession?.id !== session.id) return {};
+              return {
+                messages: state.messages.map((m) => {
+                  if (m.id !== tempAiId) return m;
+                  const prevSteps = m.workflowSteps ?? [];
+                  const idx = prevSteps.findIndex((s) => s.id === step.id);
+                  const nextSteps =
+                    idx >= 0
+                      ? prevSteps.map((s, i) => (i === idx ? step : s))
+                      : [...prevSteps, step];
+                  return {
+                    ...m,
+                    isThinking: false,
+                    workflowSteps: nextSteps,
+                  };
+                }),
+              };
+            });
+          },
+          onArtifact: (artifact: ChatArtifactItem) => {
+            set((state) => {
+              if (state.activeSession?.id !== session.id) return {};
+              return {
+                messages: state.messages.map((m) => {
+                  if (m.id !== tempAiId) return m;
+                  const prevArts = m.artifacts ?? [];
+                  if (prevArts.some((a) => a.id === artifact.id)) return m;
+                  const filtered = prevArts.filter((a) => a.fileName !== artifact.fileName);
+                  return {
+                    ...m,
+                    artifacts: [...filtered, artifact],
+                  };
+                }),
               };
             });
           },
@@ -1465,6 +1606,10 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           };
         });
       } catch (err) {
+        if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+          set({ isSendingChat: false });
+          return;
+        }
         set((state) => ({
           messages: state.messages.filter(
             (m) => m.id !== tempUserId && m.id !== tempAiId
@@ -1475,6 +1620,10 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           showNotice('error', err instanceof Error ? err.message : '问答请求失败');
         }
         throw err;
+      } finally {
+        if (activeChatAbortController === controller) {
+          activeChatAbortController = null;
+        }
       }
     },
 

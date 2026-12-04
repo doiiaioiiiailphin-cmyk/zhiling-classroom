@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import ctypes
+from io import BytesIO
 from pathlib import Path
 import re
 import struct
@@ -8,6 +9,8 @@ import subprocess
 import sys
 import tempfile
 from uuid import uuid4
+import xml.etree.ElementTree as ET
+import zipfile
 import zlib
 
 from ..errors import AppError
@@ -15,14 +18,21 @@ from ..repository import Repository
 from ..schemas import CaptureScreenRequest, SessionAttachmentItem
 
 SAFE_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
-MAX_UPLOAD_BYTES = 20 * 1024 * 1024
+MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 ALLOWED_IMAGE_MIMES = {
     "image/png": ".png",
     "image/jpeg": ".jpg",
     "image/webp": ".webp",
     "image/gif": ".gif",
 }
-TEXT_EXTENSIONS = {".md", ".txt", ".csv", ".json", ".py", ".cpp", ".c", ".h", ".hpp", ".java", ".ts", ".js", ".tex"}
+TEXT_EXTENSIONS = {
+    ".md", ".txt", ".csv", ".tsv", ".json", ".py", ".cpp", ".c", ".h", ".hpp",
+    ".java", ".ts", ".tsx", ".js", ".jsx", ".tex", ".html", ".htm", ".svg",
+    ".xml", ".yaml", ".yml", ".sql",
+}
+OFFICE_EXTENSIONS = {".pptx", ".docx", ".xlsx"}
+ARCHIVE_EXTENSIONS = {".zip"}
+SUPPORTED_MATERIAL_EXTENSIONS = TEXT_EXTENSIONS | OFFICE_EXTENSIONS | ARCHIVE_EXTENSIONS | {".pdf"}
 
 
 def parse_image_dimensions(data: bytes, mime_type: str) -> tuple[int | None, int | None]:
@@ -116,18 +126,188 @@ def _extract_pdf_text_fallback(data: bytes, max_chars: int = 24000) -> str:
     return "\n".join(pieces)[:max_chars].strip()
 
 
+def _safe_zip_member_bytes(zf: zipfile.ZipFile, name: str, max_bytes: int = 1024 * 1024) -> bytes | None:
+    try:
+        info = zf.getinfo(name)
+    except KeyError:
+        return None
+    if info.file_size > max_bytes * 4:
+        return None
+    with zf.open(info, "r") as fh:
+        return fh.read(max_bytes)
+
+
+def _extract_pptx_text(file_name: str, data: bytes, max_chars: int = 24000) -> str:
+    try:
+        with zipfile.ZipFile(BytesIO(data), "r") as zf:
+            slide_names = [
+                n for n in zf.namelist()
+                if re.fullmatch(r"ppt/slides/slide\d+\.xml", n)
+            ]
+            slide_names.sort(key=lambda s: int(re.search(r"(\d+)\.xml$", s).group(1)))  # type: ignore[union-attr]
+            out: list[str] = []
+            used = 0
+            for idx, sname in enumerate(slide_names, start=1):
+                raw_xml = _safe_zip_member_bytes(zf, sname)
+                if not raw_xml:
+                    continue
+                try:
+                    root = ET.fromstring(raw_xml)
+                except ET.ParseError:
+                    continue
+                texts = [
+                    elem.text.strip()
+                    for elem in root.iter()
+                    if elem.tag.endswith("}t") and elem.text and elem.text.strip()
+                ]
+                if not texts:
+                    continue
+                slide_block = f"[Slide {idx}] " + " ".join(texts)
+                out.append(slide_block)
+                used += len(slide_block) + 1
+                if used >= max_chars:
+                    break
+            extracted = "\n".join(out)[:max_chars].strip()
+            return extracted or f"（已上传 PowerPoint 演示文稿：{file_name}，共 {len(slide_names)} 页）"
+    except (zipfile.BadZipFile, OSError, ValueError):
+        return f"（已上传 PowerPoint 文件：{file_name}）"
+
+
+def _extract_docx_text(file_name: str, data: bytes, max_chars: int = 24000) -> str:
+    try:
+        with zipfile.ZipFile(BytesIO(data), "r") as zf:
+            raw_xml = _safe_zip_member_bytes(zf, "word/document.xml", max_bytes=2 * 1024 * 1024)
+            if not raw_xml:
+                return f"（已上传 Word 文档：{file_name}）"
+            root = ET.fromstring(raw_xml)
+            paragraphs: list[str] = []
+            used = 0
+            for elem in root.iter():
+                if elem.tag.endswith("}p"):
+                    runs = [
+                        t.text.strip()
+                        for t in elem.iter()
+                        if t.tag.endswith("}t") and t.text and t.text.strip()
+                    ]
+                    if runs:
+                        line = "".join(runs)
+                        paragraphs.append(line)
+                        used += len(line) + 1
+                        if used >= max_chars:
+                            break
+            extracted = "\n".join(paragraphs)[:max_chars].strip()
+            return extracted or f"（已上传 Word 文档：{file_name}）"
+    except (zipfile.BadZipFile, ET.ParseError, OSError, ValueError):
+        return f"（已上传 Word 文档：{file_name}）"
+
+
+def _extract_xlsx_text(file_name: str, data: bytes, max_chars: int = 24000) -> str:
+    try:
+        with zipfile.ZipFile(BytesIO(data), "r") as zf:
+            shared: list[str] = []
+            ss_raw = _safe_zip_member_bytes(zf, "xl/sharedStrings.xml", max_bytes=2 * 1024 * 1024)
+            if ss_raw:
+                try:
+                    ss_root = ET.fromstring(ss_raw)
+                    for si in ss_root:
+                        texts = [
+                            t.text or ""
+                            for t in si.iter()
+                            if t.tag.endswith("}t")
+                        ]
+                        shared.append("".join(texts))
+                except ET.ParseError:
+                    pass
+            sheet_names = sorted(
+                n for n in zf.namelist()
+                if re.fullmatch(r"xl/worksheets/sheet\d+\.xml", n)
+            )
+            out: list[str] = []
+            used = 0
+            for sname in sheet_names[:8]:
+                sraw = _safe_zip_member_bytes(zf, sname)
+                if not sraw:
+                    continue
+                try:
+                    sroot = ET.fromstring(sraw)
+                except ET.ParseError:
+                    continue
+                rows_text: list[str] = []
+                for row_el in sroot.iter():
+                    if not row_el.tag.endswith("}row"):
+                        continue
+                    cells: list[str] = []
+                    for c_el in row_el:
+                        if not c_el.tag.endswith("}c"):
+                            continue
+                        ctype = c_el.attrib.get("t")
+                        val = ""
+                        if ctype == "inlineStr":
+                            val = "".join(t.text or "" for t in c_el.iter() if t.tag.endswith("}t"))
+                        else:
+                            v_el = next((ch for ch in c_el if ch.tag.endswith("}v")), None)
+                            if v_el is not None and v_el.text is not None:
+                                if ctype == "s" and v_el.text.isdigit():
+                                    idx = int(v_el.text)
+                                    val = shared[idx] if 0 <= idx < len(shared) else v_el.text
+                                else:
+                                    val = v_el.text
+                        if val.strip():
+                            cells.append(val.strip())
+                    if cells:
+                        rows_text.append(" | ".join(cells))
+                    if len(rows_text) >= 120:
+                        break
+                if rows_text:
+                    block = f"[{Path(sname).stem}]\n" + "\n".join(rows_text)
+                    out.append(block)
+                    used += len(block) + 1
+                    if used >= max_chars:
+                        break
+            extracted = "\n\n".join(out)[:max_chars].strip()
+            return extracted or f"（已上传 Excel 表格：{file_name}，共 {len(sheet_names)} 个工作表）"
+    except (zipfile.BadZipFile, OSError, ValueError):
+        return f"（已上传 Excel 表格：{file_name}）"
+
+
+def _extract_zip_manifest(file_name: str, data: bytes, max_chars: int = 8000) -> str:
+    try:
+        with zipfile.ZipFile(BytesIO(data), "r") as zf:
+            infos = [i for i in zf.infolist() if not i.is_dir()][:100]
+            lines = [f"压缩包《{file_name}》文件清单："]
+            for info in infos:
+                lines.append(f"- {info.filename} ({info.file_size} bytes)")
+            return "\n".join(lines)[:max_chars]
+    except (zipfile.BadZipFile, OSError, ValueError):
+        return f"（已上传压缩包：{file_name}）"
+
+
 def extract_material_text(file_name: str, mime_type: str, data: bytes) -> str:
     suffix = Path(file_name).suffix.lower()
     if suffix == ".pdf" or mime_type == "application/pdf":
         text = _extract_pdf_text_fallback(data)
         return text or f"（已挂载 PDF 讲义文件：{file_name}）"
-    if suffix in TEXT_EXTENSIONS or mime_type.startswith("text/"):
+    if suffix == ".pptx" or "presentationml" in mime_type:
+        return _extract_pptx_text(file_name, data)
+    if suffix == ".docx" or "wordprocessingml" in mime_type:
+        return _extract_docx_text(file_name, data)
+    if suffix == ".xlsx" or "spreadsheetml" in mime_type:
+        return _extract_xlsx_text(file_name, data)
+    if suffix == ".zip" or mime_type in ("application/zip", "application/x-zip-compressed"):
+        return _extract_zip_manifest(file_name, data)
+    if suffix in TEXT_EXTENSIONS or mime_type.startswith("text/") or mime_type == "image/svg+xml":
         for enc in ("utf-8", "utf-8-sig", "gb18030"):
             try:
                 return data.decode(enc)[:24000].strip()
             except UnicodeDecodeError:
                 continue
-    raise AppError(400, "UNSUPPORTED_ATTACHMENT", "仅支持上传 PNG/JPG/WebP 图片，或 MD/TXT/PDF/代码讲义文件")
+        if suffix in SUPPORTED_MATERIAL_EXTENSIONS:
+            return f"（已上传文件：{file_name}）"
+    raise AppError(
+        400,
+        "UNSUPPORTED_ATTACHMENT",
+        "仅支持 PNG/JPG/WebP 图片，或 PPTX/DOCX/XLSX/PDF/MD/TXT/HTML/CSV/代码/ZIP 文件",
+    )
 
 
 def capture_macos_desktop_png() -> tuple[bytes, int, int]:
@@ -309,7 +489,7 @@ class AttachmentStorage:
         if not data:
             raise AppError(400, "EMPTY_ATTACHMENT", "上传的附件内容为空")
         if len(data) > MAX_UPLOAD_BYTES:
-            raise AppError(400, "ATTACHMENT_TOO_LARGE", "单个附件不能超过 20 MB")
+            raise AppError(400, "ATTACHMENT_TOO_LARGE", "单个附件不能超过 50 MB")
 
         normalized_mime = (mime_type or "application/octet-stream").split(";")[0].strip().lower()
         attachment_id = uuid4().hex

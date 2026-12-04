@@ -12,7 +12,9 @@ import {
   Link2,
   Loader2,
   RefreshCw,
+  ShieldCheck,
   SlidersHorizontal,
+  Terminal,
   Workflow,
 } from 'lucide-react';
 import {
@@ -70,6 +72,11 @@ export const SettingsModal: React.FC = () => {
     settings,
     aec3Addon,
     addonDownload,
+    qaSandboxStatus,
+    qaSandboxDownloading,
+    qaSandboxDownloadProgress,
+    refreshQaSandboxStatus,
+    installQaSandboxRuntime,
     ensureBuiltinAsrReady,
     updateSettings,
     requestToggleWebrtcAec3,
@@ -127,8 +134,10 @@ export const SettingsModal: React.FC = () => {
   }, [settingsOpen, settingsDefaultTab, resetMobileOverscroll]);
 
   useEffect(() => {
-    if (!settingsOpen || IS_MOCK_MODE) return;
+    if (!settingsOpen) return;
     let active = true;
+    void refreshQaSandboxStatus().catch(() => undefined);
+    if (IS_MOCK_MODE) return;
     void api
       .getBuiltinAsrReady()
       .then((ready) => {
@@ -140,7 +149,7 @@ export const SettingsModal: React.FC = () => {
     return () => {
       active = false;
     };
-  }, [settingsOpen, addonDownload.stage]);
+  }, [settingsOpen, addonDownload.stage, refreshQaSandboxStatus]);
 
   const handleMobileBack = useCallback((): boolean => {
     if (!settingsOpen || !useMobilePageLayout) return false;
@@ -254,6 +263,162 @@ export const SettingsModal: React.FC = () => {
 
   const generalSummarySubtitle = `${activeAudioModeLabel} · 导出 ${defaultExportLabel} · 热词 ${settings.globalHotwords.length} 个`;
 
+  const qaSandboxCfg = settings.qaSandbox ?? {
+    enabled: true,
+    runtimeMode: 'auto' as const,
+    maxSteps: 16,
+    stepTimeoutSeconds: 30,
+    allowNetwork: false,
+    dockerImage: 'python:3.12-slim',
+  };
+
+  const renderQaSandboxCard = (compact = false) => (
+    <div
+      className={
+        compact
+          ? 'rounded-2xl border border-[#EAEDF1] bg-white shadow-[0_1px_2px_rgba(31,35,41,0.03)] p-4 space-y-3.5'
+          : 'rounded-xl border border-[#DEE0E3] bg-[#F8F9FA] p-4 space-y-3.5'
+      }
+    >
+      <div className="flex items-start justify-between gap-3 flex-wrap">
+        <div className="space-y-1 min-w-0">
+          <div className="flex items-center gap-2 flex-wrap">
+            <Terminal className="w-4 h-4 text-[#1456F0] shrink-0" />
+            <span className="text-[15px] font-semibold text-[#1F2329]">
+              AI 进阶功能（沙盒与内联生成式界面）
+            </span>
+            {(qaSandboxCfg.enabled || qaSandboxDownloading) && (
+              <span
+                className={`px-2 py-0.5 rounded-md text-[13px] font-medium inline-flex items-center gap-1 ${
+                  qaSandboxStatus?.ready
+                    ? 'bg-[#EBF9F1] text-[#008744] border border-[#B7EBCD]'
+                    : 'bg-[#FFF3E8] text-[#D95B00] border border-[#FFD9BA]'
+                }`}
+              >
+                <ShieldCheck className="w-3.5 h-3.5" />
+                <span>{qaSandboxStatus?.ready ? '已就绪' : '待配置'}</span>
+              </span>
+            )}
+          </div>
+          <p className="text-[14px] text-[#646A73] leading-relaxed">
+            开启多步代码/文档沙盒与内联交互图例；关闭后仅保留常规问答、文本复制与 HTML 代码框预览。
+          </p>
+        </div>
+
+        <Switch
+          checked={qaSandboxCfg.enabled}
+          ariaLabel="启用 AI 进阶功能"
+          onChange={(checked) =>
+            void updateSettings((prev) => ({
+              ...prev,
+              qaSandbox: { ...(prev.qaSandbox ?? qaSandboxCfg), enabled: checked },
+            }))
+          }
+        />
+      </div>
+
+      {(qaSandboxCfg.enabled || qaSandboxDownloading) &&
+        (!qaSandboxStatus?.managedAddonInstalled || qaSandboxDownloading) && (
+        <div className="rounded-lg border border-[#DCE4F7] bg-white px-3 py-2.5 flex items-center justify-between gap-3 flex-wrap">
+          <div className="text-[14px] text-[#4E5969] min-w-0">
+            {qaSandboxDownloading
+              ? `正在安装便携文档运行套件（${qaSandboxDownloadProgress?.percent ?? 10}%）...`
+              : '按需安装便携 Python 文档与绘图套件（PPTX / DOCX / XLSX / 图表）'}
+          </div>
+          <button
+            type="button"
+            disabled={qaSandboxDownloading}
+            onClick={() => void installQaSandboxRuntime()}
+            className="h-8 px-3 rounded-lg bg-[#1456F0] hover:bg-[#3370FF] text-white text-[14px] font-medium inline-flex items-center gap-1.5 disabled:opacity-60 cursor-pointer shrink-0"
+          >
+            {qaSandboxDownloading ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Download className="w-3.5 h-3.5" />
+            )}
+            <span>{qaSandboxDownloading ? '安装中...' : '一键安装套件'}</span>
+          </button>
+        </div>
+      )}
+
+      {qaSandboxCfg.enabled && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-0.5">
+          <div className="space-y-1">
+            <label className="block text-[13px] font-medium text-[#4E5969]">
+              执行环境策略
+            </label>
+            <Select
+              value={qaSandboxCfg.runtimeMode}
+              options={[
+                { value: 'auto', label: '自动选择（优先本地加固沙盒）' },
+                { value: 'local', label: '本地 OS 加固沙盒（免 Docker）' },
+                {
+                  value: 'docker',
+                  label: qaSandboxStatus?.dockerAvailable
+                    ? 'Docker 容器强隔离（已检测到 Docker）'
+                    : 'Docker 容器强隔离（需本机启动 Docker）',
+                },
+              ]}
+              onChange={(val) =>
+                void updateSettings((prev) => ({
+                  ...prev,
+                  qaSandbox: {
+                    ...(prev.qaSandbox ?? qaSandboxCfg),
+                    runtimeMode: val as 'auto' | 'local' | 'docker',
+                  },
+                }))
+              }
+            />
+          </div>
+
+          <div className="space-y-1">
+            <label className="block text-[13px] font-medium text-[#4E5969]">
+              单次问答最大工作流步数
+            </label>
+            <Select
+              value={String(qaSandboxCfg.maxSteps)}
+              options={[
+                { value: '8', label: '8 步（快速轻量）' },
+                { value: '16', label: '16 步（推荐，适合编辑 PPT/文档）' },
+                { value: '24', label: '24 步（超长复杂任务）' },
+              ]}
+              onChange={(val) =>
+                void updateSettings((prev) => ({
+                  ...prev,
+                  qaSandbox: {
+                    ...(prev.qaSandbox ?? qaSandboxCfg),
+                    maxSteps: Number(val) || 16,
+                  },
+                }))
+              }
+            />
+          </div>
+
+          <div className="sm:col-span-2 flex items-center justify-between gap-3 rounded-lg border border-[#ECEEF2] bg-white px-3 py-2.5">
+            <div className="min-w-0">
+              <div className="text-[14px] font-medium text-[#1F2329]">
+                允许沙盒访问外网
+              </div>
+              <div className="text-[12px] text-[#646A73]">
+                默认强烈建议关闭，以防课堂内容或本地数据通过脚本外传
+              </div>
+            </div>
+            <Switch
+              checked={qaSandboxCfg.allowNetwork}
+              ariaLabel="允许沙盒访问外网"
+              onChange={(checked) =>
+                void updateSettings((prev) => ({
+                  ...prev,
+                  qaSandbox: { ...(prev.qaSandbox ?? qaSandboxCfg), allowNetwork: checked },
+                }))
+              }
+            />
+          </div>
+        </div>
+      )}
+    </div>
+  );
+
   const openMobileSection = (section: SettingsTabKey) => {
     triggerHaptic('selection');
     setActiveTab(section);
@@ -316,7 +481,7 @@ export const SettingsModal: React.FC = () => {
     appUpdate.status === 'verifying' ||
     appUpdate.status === 'applying';
 
-  const currentVersionLabel = `v${appUpdate.info?.currentVersion || '0.1.14'}`;
+  const currentVersionLabel = `v${appUpdate.info?.currentVersion || '0.1.15'}`;
 
   const renderMobileSubpageContent = (section: SettingsTabKey) => {
     if (section === 'llm') {
@@ -1126,6 +1291,12 @@ export const SettingsModal: React.FC = () => {
           </div>
         </section>
 
+        {/* AI 进阶功能 */}
+        <section className="space-y-2">
+          <h3 className="text-[14px] font-medium text-[#646A73] px-1">AI 进阶功能</h3>
+          {renderQaSandboxCard(true)}
+        </section>
+
         {/* 分组 3：录音与存储开关 */}
         <section className="space-y-2">
           <h3 className="text-[14px] font-medium text-[#646A73] px-1">录音与存储</h3>
@@ -1514,6 +1685,7 @@ export const SettingsModal: React.FC = () => {
                   <button
                     key={tab.key}
                     type="button"
+                    data-settings-tab={tab.key}
                     onClick={() => setActiveTab(tab.key)}
                     className={`shrink-0 md:w-full flex items-center gap-2 md:gap-2.5 rounded-lg px-3 md:px-3.5 py-2 md:py-2.5 text-[14px] md:text-[15px] transition-colors cursor-pointer whitespace-nowrap ${
                       active
@@ -2438,6 +2610,9 @@ export const SettingsModal: React.FC = () => {
                       />
                     </div>
                   </div>
+
+                  {/* 问答沙盒与长工作流引擎 */}
+                  {renderQaSandboxCard(false)}
 
                   {/* 关于知聆课堂与 CNB 自动更新 */}
                   <div className="rounded-[12px] border border-[#E5E6EB] bg-[#F7F8FA] p-4 space-y-3">

@@ -26,6 +26,7 @@ from .services.attachments import AttachmentStorage
 from .services.audio import AudioStorage
 from .services.builtin_asr import BuiltinAsrRuntime
 from .services.classroom_ai import ClassroomAI
+from .services.sandbox import SandboxManager
 from .services.stream import ClassroomStreams
 from .services.updater import AppUpdaterService
 from .services.win_audio import WindowsAudioBackend
@@ -140,7 +141,15 @@ def create_app(
                     data_dir / "addons" / "opencode-free", client, settings.save_opencode_catalog,
                     runtime_dir=opencode_cli_dir,
                 )
-                ai = ClassroomAI(repo, settings, client, locks, attachments=attachments, opencode=opencode)
+                sandbox = SandboxManager(
+                    data_dir / "sandboxes",
+                    data_dir / "addons" / "qa-sandbox",
+                    data_root=data_dir,
+                )
+                ai = ClassroomAI(
+                    repo, settings, client, locks,
+                    attachments=attachments, opencode=opencode, sandbox=sandbox,
+                )
                 builtin_asr = BuiltinAsrRuntime(builtin_asr_dir or data_dir / "addons" / "builtin-free-asr")
                 streams = ClassroomStreams(repo, settings, client, locks, audio, ai, builtin_asr)
                 addons = WebRtcAec3AddonManager(data_dir / "addons")
@@ -150,6 +159,7 @@ def create_app(
                 app.state.settings = settings
                 app.state.http = client
                 app.state.opencode = opencode
+                app.state.sandbox = sandbox
                 app.state.audio = audio
                 app.state.attachments = attachments
                 app.state.ai = ai

@@ -93,6 +93,8 @@ class ClassroomStreams:
             await self.audio.delete_session(self.repo, session_id)
             if self.ai.attachments is not None:
                 await self.ai.attachments.cleanup_session_dir(session_id)
+            if self.ai.sandbox is not None:
+                await self.ai.sandbox.cleanup_session(session_id)
         finally:
             lease.release()
 

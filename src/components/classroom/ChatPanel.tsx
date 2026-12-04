@@ -1,14 +1,17 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUp,
   BookmarkCheck,
+  Check,
   Clock,
   Code2,
+  Copy,
+  Download,
   FileText,
   Loader2,
   MessageSquareText,
   Paperclip,
-  Radio,
+  Square,
   X,
 } from 'lucide-react';
 import { useOverscrollSpring } from '../../hooks/useOverscrollSpring';
@@ -26,10 +29,19 @@ import {
   isAndroidPlatform,
   useViewportLayout,
 } from '../../utils/desktopBridge';
+import {
+  copyTextToClipboard,
+  downloadArtifactFile,
+  stripMarkdownToPlainText,
+} from '../../utils/fileDownload';
+import { ChromelessWidgetFrame } from '../genui';
 import { IconButton } from '../ui/IconButton';
+import { InlineHtmlArtifact } from '../ui/InlineHtmlArtifact';
 import { MarkdownRenderer } from '../ui/MarkdownRenderer';
 import { Modal } from '../ui/Modal';
+import { QaFileArtifactCard, QaImageArtifactCard } from '../ui/QaArtifactCard';
 import { ThinkingDisclosure } from '../ui/ThinkingDisclosure';
+import { WorkflowStepsDisclosure } from '../ui/WorkflowStepsDisclosure';
 
 const BOTTOM_SNAP_THRESHOLD_PX = 32;
 
@@ -37,14 +49,42 @@ function checkIsAtBottom(el: HTMLDivElement): boolean {
   return el.scrollHeight - el.scrollTop - el.clientHeight <= BOTTOM_SNAP_THRESHOLD_PX;
 }
 
+type LightboxPreview = {
+  url: string;
+  fileName: string;
+  downloadUrl?: string;
+};
+
+function messageHasInlineHtml(msg: ChatMessage): boolean {
+  if (
+    msg.artifacts?.some(
+      (a) => (a.kind === 'html' || a.kind === 'widget') && Boolean(a.htmlContent)
+    )
+  ) {
+    return true;
+  }
+  return /```(?:html|html-preview|htm|genui-html|widget)\b/i.test(msg.content);
+}
+
 interface ChatMessageRowProps {
   message: ChatMessage;
+  autoExpandHtml: boolean;
+  enableGenerativeUi: boolean;
   onTimestampClick: (ms: number) => void;
-  onPreviewImage: (att: SessionAttachmentItem) => void;
+  onPreviewImage: (preview: LightboxPreview) => void;
+  onSendPrompt: (prompt: string) => void;
 }
 
 const ChatMessageRow: React.FC<ChatMessageRowProps> = React.memo(
-  ({ message, onTimestampClick, onPreviewImage }) => {
+  ({
+    message,
+    autoExpandHtml,
+    enableGenerativeUi,
+    onTimestampClick,
+    onPreviewImage,
+    onSendPrompt,
+  }) => {
+    const [copiedKind, setCopiedKind] = useState<'md' | 'plain' | null>(null);
     const isUser = message.role === 'user';
     const isLiveMessage = Boolean(message.isStreaming);
     const isActivelyStreamingContent = Boolean(message.isStreaming && !message.isThinking);
@@ -54,9 +94,32 @@ const ChatMessageRow: React.FC<ChatMessageRowProps> = React.memo(
       isUser ? false : isLiveMessage
     );
 
+    const handleMarkdownImageClick = useCallback(
+      (info: { url: string; alt: string; fileName: string }) => {
+        onPreviewImage({
+          url: info.url,
+          fileName: info.fileName,
+          downloadUrl: info.url.startsWith('/api/v1/sessions/')
+            ? `${info.url}?download=1`
+            : info.url,
+        });
+      },
+      [onPreviewImage]
+    );
+
+    const handleCopy = async (kind: 'md' | 'plain') => {
+      const target =
+        kind === 'md' ? message.content : stripMarkdownToPlainText(message.content);
+      const ok = await copyTextToClipboard(target);
+      if (ok) {
+        setCopiedKind(kind);
+        window.setTimeout(() => setCopiedKind(null), 1600);
+      }
+    };
+
     if (isUser) {
       return (
-        <div className="flex flex-col items-end gap-2">
+        <div className="group flex flex-col items-end gap-2">
           {message.attachments && message.attachments.length > 0 && (
             <div className="flex flex-wrap justify-end gap-2 max-w-[82%]">
               {message.attachments.map((att) =>
@@ -72,7 +135,13 @@ const ChatMessageRow: React.FC<ChatMessageRowProps> = React.memo(
                   <button
                     key={att.id}
                     type="button"
-                    onClick={() => onPreviewImage(att)}
+                    onClick={() =>
+                      onPreviewImage({
+                        url: att.url,
+                        fileName: att.fileName,
+                        downloadUrl: att.url,
+                      })
+                    }
                     className="rounded-xl overflow-hidden border border-[#DEE0E3] bg-[#F8F9FA] hover:border-[#1456F0] transition-colors cursor-pointer"
                   >
                     <img
@@ -88,6 +157,25 @@ const ChatMessageRow: React.FC<ChatMessageRowProps> = React.memo(
           <div className="max-w-[82%] rounded-2xl rounded-tr-sm bg-[#EBF2FF] px-4 py-2.5 text-[15px] leading-relaxed text-[#1F2329] whitespace-pre-wrap break-words">
             {message.content}
           </div>
+          {message.content.trim() && (
+            <button
+              type="button"
+              onClick={() => void handleCopy('md')}
+              className="opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity px-1.5 py-0.5 rounded text-[13px] text-[#646A73] hover:text-[#1F2329] inline-flex items-center gap-1 cursor-pointer"
+            >
+              {copiedKind === 'md' ? (
+                <>
+                  <Check className="w-3 h-3 text-[#00A854]" />
+                  <span className="text-[#00A854]">已复制</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3 h-3" />
+                  <span>复制</span>
+                </>
+              )}
+            </button>
+          )}
         </div>
       );
     }
@@ -95,7 +183,20 @@ const ChatMessageRow: React.FC<ChatMessageRowProps> = React.memo(
     const hasThinking =
       Boolean(message.thinking && message.thinking.trim().length > 0) ||
       Boolean(message.isThinking);
+    const hasWorkflowSteps = Boolean(message.workflowSteps && message.workflowSteps.length > 0);
     const hasVisibleContent = smoothContent.length > 0;
+    const artifacts = message.artifacts ?? [];
+    // Skip duplicate gallery rendering for images already embedded inline in Markdown content
+    const unreferencedImages = artifacts.filter(
+      (a) => a.kind === 'image' && !message.content.includes(a.url)
+    );
+    const standaloneHtmlArtifacts = artifacts.filter(
+      (a) => a.kind === 'html' && Boolean(a.htmlContent)
+    );
+    const standaloneWidgetArtifacts = artifacts.filter(
+      (a) => a.kind === 'widget' && Boolean(a.htmlContent)
+    );
+    const fileArtifacts = artifacts.filter((a) => a.kind === 'file');
 
     return (
       <div className={`w-full py-1 space-y-2.5 ${isLiveMessage ? 'animate-stream-block' : ''}`}>
@@ -107,17 +208,109 @@ const ChatMessageRow: React.FC<ChatMessageRowProps> = React.memo(
           />
         )}
 
+        {hasWorkflowSteps && (
+          <WorkflowStepsDisclosure
+            steps={message.workflowSteps}
+            isStreaming={isLiveMessage}
+          />
+        )}
+
         {hasVisibleContent ? (
           <MarkdownRenderer
             content={smoothContent}
             isStreaming={isActivelyStreamingContent || isContentAnimating}
+            enableInlineHtml
+            enableGenerativeUi={enableGenerativeUi}
+            autoExpandHtml={autoExpandHtml}
             onTimestampClick={onTimestampClick}
+            onSendPrompt={onSendPrompt}
+            onImageClick={handleMarkdownImageClick}
           />
-        ) : message.isStreaming && !message.isThinking ? (
+        ) : message.isStreaming && !message.isThinking && !hasWorkflowSteps ? (
           <div className="py-0.5 text-[14px] font-medium thinking-shimmer inline-block">
             正在生成回答...
           </div>
         ) : null}
+
+        {unreferencedImages.length > 0 && (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+            {unreferencedImages.map((art) => (
+              <QaImageArtifactCard
+                key={art.id}
+                artifact={art}
+                onPreview={(info) =>
+                  onPreviewImage({
+                    url: info.url,
+                    fileName: info.fileName,
+                    downloadUrl: art.downloadUrl,
+                  })
+                }
+              />
+            ))}
+          </div>
+        )}
+
+        {enableGenerativeUi &&
+          standaloneWidgetArtifacts.map((art) => (
+            <ChromelessWidgetFrame key={art.id} html={art.htmlContent ?? ''} />
+          ))}
+
+        {standaloneHtmlArtifacts.map((art) => (
+          <InlineHtmlArtifact
+            key={art.id}
+            html={art.htmlContent ?? ''}
+            title={art.title || art.fileName}
+            fileName={art.fileName}
+            defaultExpanded={autoExpandHtml}
+          />
+        ))}
+
+        {fileArtifacts.length > 0 && (
+          <div className="space-y-2 pt-1">
+            {fileArtifacts.map((art) => (
+              <QaFileArtifactCard key={art.id} artifact={art} />
+            ))}
+          </div>
+        )}
+
+        {!isLiveMessage && message.content.trim().length > 0 && (
+          <div
+            className="pt-0.5 flex items-center gap-1.5 flex-wrap text-[13px] text-[#646A73]"
+            data-chat-actions={message.id}
+          >
+            <button
+              type="button"
+              onClick={() => void handleCopy('md')}
+              className="h-7 px-2 rounded-lg hover:bg-[#F2F3F5] hover:text-[#1F2329] inline-flex items-center gap-1 transition-colors cursor-pointer"
+            >
+              {copiedKind === 'md' ? (
+                <>
+                  <Check className="w-3.5 h-3.5 text-[#00A854]" />
+                  <span className="text-[#00A854] font-medium">已复制</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3.5 h-3.5" />
+                  <span>复制回答</span>
+                </>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleCopy('plain')}
+              className="h-7 px-2 rounded-lg hover:bg-[#F2F3F5] hover:text-[#1F2329] inline-flex items-center gap-1 transition-colors cursor-pointer"
+            >
+              {copiedKind === 'plain' ? (
+                <>
+                  <Check className="w-3.5 h-3.5 text-[#00A854]" />
+                  <span className="text-[#00A854] font-medium">已复制纯文本</span>
+                </>
+              ) : (
+                <span>复制纯文本</span>
+              )}
+            </button>
+          </div>
+        )}
       </div>
     );
   }
@@ -128,12 +321,13 @@ ChatMessageRow.displayName = 'ChatMessageRow';
 interface ChatComposerProps {
   isSendingChat: boolean;
   onSend: (text: string, attachments?: SessionAttachmentItem[]) => Promise<void>;
+  onStop: () => void;
   mobileDockMode?: boolean;
   mobileDockVisible?: boolean;
 }
 
 const ChatComposer: React.FC<ChatComposerProps> = React.memo(
-  ({ isSendingChat, onSend, mobileDockMode = false, mobileDockVisible = true }) => {
+  ({ isSendingChat, onSend, onStop, mobileDockMode = false, mobileDockVisible = true }) => {
   const prefill = useAppStore((s) => s.chatDraftPrefill);
   const clearChatDraftPrefill = useAppStore((s) => s.clearChatDraftPrefill);
   const uploadSessionAttachment = useAppStore((s) => s.uploadSessionAttachment);
@@ -337,7 +531,7 @@ const ChatComposer: React.FC<ChatComposerProps> = React.memo(
         ref={fileInputRef}
         type="file"
         multiple
-        accept="image/png,image/jpeg,image/webp,.pdf,.md,.txt,.py,.cpp,.c,.java"
+        accept="image/png,image/jpeg,image/webp,image/gif,.pptx,.docx,.xlsx,.pdf,.csv,.tsv,.json,.html,.htm,.svg,.xml,.yaml,.yml,.md,.txt,.py,.cpp,.c,.java,.ts,.js,.zip"
         className="hidden"
         onChange={(e) => {
           if (e.target.files?.length) {
@@ -404,8 +598,8 @@ const ChatComposer: React.FC<ChatComposerProps> = React.memo(
             }}
             placeholder={
               mobileDockMode || isAndroidPlatform()
-                ? '询问本堂课要点...'
-                : `询问本堂课要点、直接 ${getPasteShortcutLabel()} 粘贴板书截图提问...`
+                ? '询问本堂课要点或让 AI 生成文档/图表...'
+                : `询问课堂要点、上传 PPT/Word 编辑，或 ${getPasteShortcutLabel()} 粘贴截图...`
             }
             className={
               mobileDockMode
@@ -414,15 +608,26 @@ const ChatComposer: React.FC<ChatComposerProps> = React.memo(
             }
           />
 
-          <IconButton
-            icon={ArrowUp}
-            size="md"
-            variant="primary"
-            className={mobileDockMode ? 'rounded-xl' : ''}
-            tooltip="发送提问"
-            disabled={!input.trim() || isSendingChat || uploadingCount > 0}
-            onClick={() => void handleSubmit()}
-          />
+          {isSendingChat ? (
+            <IconButton
+              icon={Square}
+              size="md"
+              variant="danger"
+              className={mobileDockMode ? 'rounded-xl' : ''}
+              tooltip="停止生成"
+              onClick={onStop}
+            />
+          ) : (
+            <IconButton
+              icon={ArrowUp}
+              size="md"
+              variant="primary"
+              className={mobileDockMode ? 'rounded-xl' : ''}
+              tooltip="发送提问"
+              disabled={!input.trim() || uploadingCount > 0}
+              onClick={() => void handleSubmit()}
+            />
+          )}
         </div>
 
         {/* 移动端底栏右下角预留与持久变形切换按钮像素对齐的槽位 */}
@@ -445,14 +650,22 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
   ({ mobileDockMode = false, mobileDockVisible = true }) => {
   const sessionId = useAppStore((s) => s.activeSession?.id ?? null);
   const messages = useAppStore((s) => s.messages);
-  const segmentCount = useAppStore((s) => s.segments.length);
   const isSendingChat = useAppStore((s) => s.isSendingChat);
+  const aiAdvancedEnabled = useAppStore((s) => s.settings?.qaSandbox?.enabled ?? true);
+  const isSendingChatRef = useRef(isSendingChat);
+  isSendingChatRef.current = isSendingChat;
   const sendChatQuestion = useAppStore((s) => s.sendChatQuestion);
+  const stopChatGeneration = useAppStore((s) => s.stopChatGeneration);
   const jumpToTranscript = useAppStore((s) => s.jumpToTranscript);
 
-  const [previewAttachment, setPreviewAttachment] = useState<SessionAttachmentItem | null>(
-    null
-  );
+  const [previewImage, setPreviewImage] = useState<LightboxPreview | null>(null);
+
+  const autoExpandHtmlKeys = useMemo(() => {
+    const htmlMsgKeys = messages
+      .filter((m) => m.role === 'assistant' && messageHasInlineHtml(m))
+      .map((m) => m.clientKey ?? m.id);
+    return new Set(htmlMsgKeys.slice(-3));
+  }, [messages]);
 
   const contentWrapperRef = useRef<HTMLDivElement | null>(null);
   const isAtBottomRef = useRef<boolean>(true);
@@ -714,7 +927,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
     if (!wrapper) return;
 
     const observer = new ResizeObserver(() => {
-      if (isAtBottomRef.current && !isRestoringScrollRef.current) {
+      if (isSendingChatRef.current && isAtBottomRef.current && !isRestoringScrollRef.current) {
         followBottomIfAlreadyAtBottom();
       }
     });
@@ -786,6 +999,13 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
     [scrollRef, sendChatQuestion]
   );
 
+  const handleSendPrompt = useCallback(
+    (prompt: string) => {
+      void handleSend(prompt);
+    },
+    [handleSend]
+  );
+
   const visibleMessages =
     range.endIndex >= range.startIndex
       ? messages.slice(range.startIndex, range.endIndex + 1)
@@ -801,13 +1021,6 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
           />
           <span>课堂实时问答</span>
         </div>
-
-        <div className="flex items-center gap-1.5 text-[14px] text-[#4E5969] min-w-0">
-          <Radio className="w-4 h-4 text-[#1456F0] shrink-0" strokeWidth={1.9} />
-          <span className="truncate">
-            已注入 {segmentCount} 段上下文
-          </span>
-        </div>
       </div>
 
       <div
@@ -817,21 +1030,20 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
         onPointerDown={cancelPendingRestore}
         onTouchStart={handleTouchStart}
         onTouchMove={handleTouchMove}
+        style={{ overflowAnchor: 'none' }}
         className={`flex-1 overflow-y-auto overscroll-contain-y ${mobileDockMode ? 'px-4 py-4' : 'px-6 py-5'}`}
       >
         <div ref={chatOverscroll.contentRef} className="min-h-full flex flex-col">
           {messages.length === 0 ? (
-            <div className="flex-1 flex flex-col items-center justify-center text-center px-6 space-y-3">
+            <div className="flex-1 flex flex-col items-center justify-center text-center px-6 space-y-2.5">
               <div className="w-12 h-12 rounded-2xl bg-[#EBF2FF] text-[#1456F0] flex items-center justify-center">
                 <MessageSquareText className="w-6 h-6" strokeWidth={1.8} />
               </div>
-              <div className="text-[16px] font-medium text-[#1F2329]">
-                基于本堂课实时内容的多模态 AI 助教
+              <div className="text-[16px] font-semibold text-[#1F2329]">
+                课堂 AI 助教
               </div>
-              <p className="max-w-sm text-[14px] leading-relaxed text-[#4E5969]">
-                {mobileDockMode
-                  ? '课堂转写与讲义会自动作为上下文。您可随时发送文字或图片提问、点击下方快捷胶囊追回走神内容，或点右下角按钮切回转写记录。'
-                  : '右侧课堂转写与讲义会自动作为上下文。您可随时粘贴板书截图、点击下方快捷胶囊追回走神内容，或点击回答中的时间戳直达原话。'}
+              <p className="max-w-xs text-[14px] leading-relaxed text-[#646A73]">
+                基于本堂课转写与讲义随时提问，支持截图与文档分析。
               </p>
             </div>
           ) : (
@@ -851,8 +1063,11 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
                   <div key={itemKey} data-virtual-key={itemKey} ref={measureElement}>
                     <ChatMessageRow
                       message={msg}
+                      autoExpandHtml={autoExpandHtmlKeys.has(itemKey)}
+                      enableGenerativeUi={aiAdvancedEnabled}
                       onTimestampClick={handleTimestampJump}
-                      onPreviewImage={setPreviewAttachment}
+                      onPreviewImage={setPreviewImage}
+                      onSendPrompt={handleSendPrompt}
                     />
                   </div>
                 );
@@ -865,23 +1080,42 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
       <ChatComposer
         isSendingChat={isSendingChat}
         onSend={handleSend}
+        onStop={stopChatGeneration}
         mobileDockMode={mobileDockMode}
         mobileDockVisible={mobileDockVisible}
       />
 
       <Modal
-        open={Boolean(previewAttachment)}
-        onClose={() => setPreviewAttachment(null)}
-        title={previewAttachment?.fileName ?? '课堂图片预览'}
+        open={Boolean(previewImage)}
+        onClose={() => setPreviewImage(null)}
+        title={previewImage?.fileName ?? '课堂图片预览'}
         widthClass="max-w-4xl"
       >
-        {previewAttachment && (
-          <div className="p-4 bg-[#F5F6F7] flex items-center justify-center max-h-[80vh] overflow-auto">
-            <img
-              src={previewAttachment.url}
-              alt={previewAttachment.fileName}
-              className="max-w-full max-h-[74vh] rounded-lg object-contain"
-            />
+        {previewImage && (
+          <div className="bg-[#F5F6F7] flex flex-col">
+            <div className="p-4 flex items-center justify-center max-h-[75vh] overflow-auto">
+              <img
+                src={previewImage.url}
+                alt={previewImage.fileName}
+                className="max-w-full max-h-[70vh] rounded-lg object-contain"
+              />
+            </div>
+            <div className="px-4 py-2.5 bg-white border-t border-[#ECEEF2] flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() =>
+                  void downloadArtifactFile({
+                    url: previewImage.url,
+                    downloadUrl: previewImage.downloadUrl ?? previewImage.url,
+                    fileName: previewImage.fileName,
+                  })
+                }
+                className="h-8 px-3 rounded-lg bg-[#EBF2FF] hover:bg-[#DCE8FF] border border-[#BEDAFF] text-[14px] font-medium text-[#1456F0] inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>保存图片</span>
+              </button>
+            </div>
           </div>
         )}
       </Modal>

@@ -15,12 +15,14 @@ from ..providers.opencode_bridge import OPENCODE_CLI_REQUIRED, OpenCodeBridge
 from ..repository import Locks, Repository
 from ..schemas import (
     AppSettings, BatchCorrection, BatchRegrouping, ChatMessage, CorrectedEvent, Correction, ExtractedTerms, Feature,
-    FlashcardItem, GeneratedExplanation, GeneratedFlashcards, HighlightsEvent, ModelBinding, Regrouping,
-    SegmentExplanation, SessionStudyNote, Term, ThinkingLevel,
+    FlashcardItem, GeneratedExplanation, GeneratedFlashcards, HighlightsEvent, ModelBinding,
+    QaSandboxRuntimeStatus, Regrouping, SegmentExplanation, SessionStudyNote, Term, ThinkingLevel,
 )
 from ..settings import OPENCODE_FREE_PROVIDER_ID, SettingsStore
 from .attachments import AttachmentStorage
 from .context import classroom_context
+from .qa_agent import GENERATIVE_UI_PROMPT_GUIDE, QaAgentOrchestrator
+from .sandbox import SandboxManager
 
 logger = logging.getLogger(__name__)
 Publish = Callable[[str, str, dict], Awaitable[bool]]
@@ -166,12 +168,26 @@ class ClassroomAI:
         client: httpx.AsyncClient,
         locks: Locks,
         attachments: AttachmentStorage | None = None,
-        *, opencode: OpenCodeBridge | None = None,
+        *,
+        opencode: OpenCodeBridge | None = None,
+        sandbox: SandboxManager | None = None,
     ):
         self.repo, self.settings, self.client, self.locks = repo, settings, client, locks
         self.attachments = attachments
         self.opencode = opencode
+        self.sandbox = sandbox
+        self.qa_agent = QaAgentOrchestrator(repo, sandbox) if sandbox is not None else None
         self.capacity = asyncio.Semaphore(12)
+
+    def cancel_chat(self, session_id: str) -> bool:
+        if self.qa_agent is not None:
+            return self.qa_agent.cancel(session_id)
+        return False
+
+    def sandbox_status(self, settings: AppSettings | None = None) -> QaSandboxRuntimeStatus | None:
+        if self.sandbox is None:
+            return None
+        return self.sandbox.status(settings.qa_sandbox if settings else None)
 
     async def merged_hotwords(self, session_id: str, settings: AppSettings) -> list[str]:
         folder_words = await self.repo.folder_hotwords_for_session(session_id)
@@ -322,6 +338,7 @@ class ClassroomAI:
         materials_text: str = "",
         extra_attachment_texts: list[str] | None = None,
         user_images: tuple[ImageInput, ...] = (),
+        enable_generative_ui: bool = True,
     ) -> tuple[str, list[Turn], int]:
         passages = classroom_context(segments, question)
         context = as_json([passage.wire() for passage in passages])
@@ -340,11 +357,13 @@ class ClassroomAI:
         if extra_attachment_texts:
             extras += "\n本次提问附带文档内容：\n" + "\n\n".join(extra_attachment_texts)
 
+        guide_part = f"{GENERATIVE_UI_PROMPT_GUIDE}\n" if enable_generative_ui else ""
         system = (
             "你是知聆课堂的随堂助手。优先依据课堂记录、参考讲义与用户附带的截图回答问题；"
             "引用课堂原话或时间点时，请使用 `[MM:SS]` 格式（例如 `[08:40]`）标注对应时间，方便学生点击回跳。"
             "如果记录缺少答案，明确指出课堂资料的缺口并给出严谨补充。使用用户提问的语言回答。"
-            "请使用结构清晰的 Markdown 排版；涉及数学、物理或算法公式时，请使用标准 LaTeX 语法（行内公式用 $...$，独立块级公式用 $$...$$）。"
+            "请使用结构清晰的 Markdown 排版；涉及数学、物理或算法公式时，请使用标准 LaTeX 语法（行内公式用 $...$，独立块级公式用 $$...$$）。\n"
+            f"{guide_part}"
             f"{TRUST_BOUNDARY}\n课堂记录：{context}{extras}"
         )
         turns: list[Turn] = []
@@ -390,6 +409,7 @@ class ClassroomAI:
                 materials_text=materials_text,
                 extra_attachment_texts=doc_texts,
                 user_images=user_images,
+                enable_generative_ui=settings.qa_sandbox.enabled,
             )
             async with self.capacity:
                 answer, thinking = await model.complete_with_thinking(
@@ -423,34 +443,65 @@ class ClassroomAI:
                     materials_text=materials_text,
                     extra_attachment_texts=doc_texts,
                     user_images=user_images,
+                    enable_generative_ui=latest_settings.qa_sandbox.enabled,
                 )
-                thinking_parts: list[str] = []
-                content_parts: list[str] = []
 
-                async with self.capacity:
-                    async for delta in model.stream(
-                        binding.model_id,
-                        system,
-                        turns,
+                async def direct_stream() -> AsyncIterator[dict]:
+                    thinking_parts: list[str] = []
+                    content_parts: list[str] = []
+                    async with self.capacity:
+                        async for delta in model.stream(
+                            binding.model_id,
+                            system,
+                            turns,
+                            session_id=session_id,
+                            thinking=FEATURE_THINKING["chat"],
+                        ):
+                            if delta.kind == "thinking":
+                                thinking_parts.append(delta.text)
+                                yield {"type": "thinking", "delta": delta.text}
+                            else:
+                                content_parts.append(delta.text)
+                                yield {"type": "content", "delta": delta.text}
+
+                    answer = "".join(content_parts).strip()
+                    if not answer:
+                        raise AppError(502, "PROVIDER_INVALID_RESPONSE", "供应商未返回有效回答内容")
+                    thinking_text = "".join(thinking_parts).strip()
+                    saved = await self.repo.save_chat(
+                        session_id, question, answer, ref_count,
+                        thinking=thinking_text or None, attachment_ids=attachment_ids,
+                    )
+                    yield {"type": "done", "data": saved.wire()}
+
+                if (
+                    self.qa_agent is not None
+                    and latest_settings.qa_sandbox.enabled
+                    and model.supports_native_tools()
+                ):
+                    ws = await self.repo.workspace(session_id)
+                    att_rows = await self.repo.list_session_attachment_rows(session_id)
+                    async for frame in self.qa_agent.stream_chat(
                         session_id=session_id,
-                        thinking=FEATURE_THINKING["chat"],
+                        question=question,
+                        attachment_ids=attachment_ids,
+                        ref_count=ref_count,
+                        base_system=system,
+                        turns=turns,
+                        ws=ws,
+                        attachment_rows=att_rows,
+                        model=model,
+                        model_id=binding.model_id,
+                        thinking_level=FEATURE_THINKING["chat"],
+                        settings=latest_settings,
+                        capacity=self.capacity,
+                        direct_fallback_fn=direct_stream,
                     ):
-                        if delta.kind == "thinking":
-                            thinking_parts.append(delta.text)
-                            yield {"type": "thinking", "delta": delta.text}
-                        else:
-                            content_parts.append(delta.text)
-                            yield {"type": "content", "delta": delta.text}
+                        yield frame
+                    return
 
-                answer = "".join(content_parts).strip()
-                if not answer:
-                    raise AppError(502, "PROVIDER_INVALID_RESPONSE", "供应商未返回有效回答内容")
-                thinking_text = "".join(thinking_parts).strip()
-                saved = await self.repo.save_chat(
-                    session_id, question, answer, ref_count,
-                    thinking=thinking_text or None, attachment_ids=attachment_ids,
-                )
-                yield {"type": "done", "data": saved.wire()}
+                async for frame in direct_stream():
+                    yield frame
 
         return generator()
 

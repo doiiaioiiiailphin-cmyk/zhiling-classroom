@@ -124,6 +124,29 @@ class Message(Base):
     thinking: Mapped[str | None] = mapped_column(Text)
     referenced_segment_count: Mapped[int | None] = mapped_column(Integer)
     attachment_ids_json: Mapped[str | None] = mapped_column(Text)
+    workflow_steps_json: Mapped[str | None] = mapped_column(Text)
+    artifacts_json: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now, server_default=func.current_timestamp())
+
+
+class QaArtifact(Base):
+    __tablename__ = "qa_artifacts"
+    __table_args__ = (
+        Index("ix_qa_artifacts_session", "session_id", "created_at", "id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=new_id)
+    session_id: Mapped[str] = mapped_column(ForeignKey("class_sessions.id", ondelete="CASCADE"))
+    message_id: Mapped[str | None] = mapped_column(String(64))
+    kind: Mapped[str] = mapped_column(String(24))
+    file_name: Mapped[str] = mapped_column(String(255))
+    title: Mapped[str | None] = mapped_column(String(255))
+    mime_type: Mapped[str] = mapped_column(String(120))
+    size_bytes: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    width: Mapped[int | None] = mapped_column(Integer)
+    height: Mapped[int | None] = mapped_column(Integer)
+    sha256: Mapped[str] = mapped_column(String(64), default="", server_default="")
+    rel_path: Mapped[str] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now, server_default=func.current_timestamp())
 
 
@@ -240,6 +263,8 @@ class Database:
                 ("utterances", "is_manual_edited", "BOOLEAN NOT NULL DEFAULT 0"),
                 ("chat_messages", "thinking", "TEXT"),
                 ("chat_messages", "attachment_ids_json", "TEXT"),
+                ("chat_messages", "workflow_steps_json", "TEXT"),
+                ("chat_messages", "artifacts_json", "TEXT"),
             )
             table_cols: dict[str, set[str]] = {}
             for table_name, col_name, col_ddl in migrations:

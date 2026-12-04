@@ -376,6 +376,34 @@ class ChatRequest(WireModel):
     attachment_ids: Annotated[list[Id], Field(max_length=6)] = Field(default_factory=list)
 
 
+class ChatWorkflowStep(WireModel):
+    id: str
+    index: int
+    title: str
+    tool_name: str
+    status: Literal["running", "done", "error"]
+    command_preview: str | None = None
+    output_preview: str | None = None
+    exit_code: int | None = None
+    duration_ms: int | None = None
+
+
+class ChatArtifactItem(WireModel):
+    id: Id
+    session_id: Id
+    kind: Literal["image", "file", "html", "widget"]
+    file_name: str
+    title: str | None = None
+    mime_type: str
+    size_bytes: int
+    width: int | None = None
+    height: int | None = None
+    url: str
+    download_url: str
+    html_content: str | None = None
+    created_at: str
+
+
 class ChatMessage(WireModel):
     id: Id
     session_id: Id
@@ -384,6 +412,8 @@ class ChatMessage(WireModel):
     thinking: str | None = None
     referenced_segment_count: int | None = None
     attachments: list[SessionAttachmentItem] = Field(default_factory=list)
+    workflow_steps: list[ChatWorkflowStep] = Field(default_factory=list)
+    artifacts: list[ChatArtifactItem] = Field(default_factory=list)
     created_at: str
 
 
@@ -461,6 +491,27 @@ class DesktopHotkeys(WireModel):
     toggle_mini_overlay: str = Field(default_factory=lambda: f"{_default_mod_prefix()}+O")
 
 
+class QaSandboxSettings(WireModel):
+    enabled: bool = True
+    runtime_mode: Literal["auto", "local", "docker"] = "auto"
+    max_steps: Annotated[int, Field(ge=4, le=24)] = 16
+    step_timeout_seconds: Annotated[int, Field(ge=5, le=120)] = 30
+    allow_network: bool = False
+    docker_image: Annotated[str, StringConstraints(max_length=200)] = "python:3.12-slim"
+
+
+class QaSandboxRuntimeStatus(WireModel):
+    ready: bool
+    active_backend: Literal["local", "docker", "unavailable"]
+    python_executable: str = ""
+    python_version: str = ""
+    installed_packages: list[str] = Field(default_factory=list)
+    docker_available: bool = False
+    managed_addon_installed: bool = False
+    managed_addon_size_bytes: int = 0
+    libreoffice_available: bool = False
+
+
 class AppSettings(WireModel):
     selected_llm_provider_id: str
     llm_providers: dict[str, LLMProvider]
@@ -480,6 +531,7 @@ class AppSettings(WireModel):
     enable_dual_channel_speaker_split: bool = True
     global_hotwords: Annotated[list[Label], Field(max_length=200)] = Field(default_factory=list)
     desktop_hotkeys: DesktopHotkeys = Field(default_factory=DesktopHotkeys)
+    qa_sandbox: QaSandboxSettings = Field(default_factory=QaSandboxSettings)
     enable_vad_auto_pause: bool
     auto_save_session: bool
     default_export_format: Literal["markdown", "docx", "txt"]

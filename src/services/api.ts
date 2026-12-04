@@ -5,12 +5,15 @@ import type {
   AppSettings,
   AsrProtocol,
   AudioImportProgress,
+  ChatArtifactItem,
   ChatMessage,
+  ChatWorkflowStep,
   ClassSessionCard,
   FlashcardItem,
   FolderItem,
   NativeAudioDevices,
   OpenCodeDownloadProgress,
+  QaSandboxRuntimeStatus,
   SearchHitItem,
   SegmentDetailedExplanation,
   SessionAttachmentItem,
@@ -116,9 +119,13 @@ type SseServerFrame<T> =
   | { type: 'thinking'; delta: string }
   | { type: 'content'; delta: string }
   | { type: 'status'; stage: 'generating' }
+  | { type: 'workflow_step'; step: ChatWorkflowStep }
+  | { type: 'tool_start'; stepId: string; toolName: string; commandPreview: string }
+  | { type: 'tool_output'; stepId: string; outputPreview: string; exitCode?: number; durationMs?: number }
+  | { type: 'artifact'; artifact: ChatArtifactItem }
   | {
       type: 'progress';
-      stage: OpenCodeDownloadProgress['stage'] | AudioImportProgress['stage'];
+      stage: OpenCodeDownloadProgress['stage'] | AudioImportProgress['stage'] | 'installing';
       downloadedBytes: number;
       totalBytes: number;
       percent: number;
@@ -131,7 +138,8 @@ type SseServerFrame<T> =
 async function requestSse<T>(
   path: string,
   body: unknown,
-  onFrame: (frame: SseServerFrame<T>) => void
+  onFrame: (frame: SseServerFrame<T>) => void,
+  signal?: AbortSignal
 ): Promise<T> {
   const response = await fetch(`${API_BASE_URL}${path}`, {
     method: 'POST',
@@ -140,6 +148,7 @@ async function requestSse<T>(
       Accept: 'text/event-stream',
     },
     body: body !== undefined ? JSON.stringify(body) : undefined,
+    signal,
   });
 
   if (!response.ok) throw await responseError(response);
@@ -342,8 +351,13 @@ export const api = {
     content: string,
     callbacks?: {
       attachmentIds?: string[];
+      signal?: AbortSignal;
       onThinkingDelta?: (delta: string) => void;
       onContentDelta?: (delta: string) => void;
+      onWorkflowStep?: (step: ChatWorkflowStep) => void;
+      onToolStart?: (ev: { stepId: string; toolName: string; commandPreview: string }) => void;
+      onToolOutput?: (ev: { stepId: string; outputPreview: string; exitCode?: number; durationMs?: number }) => void;
+      onArtifact?: (artifact: ChatArtifactItem) => void;
     }
   ): Promise<ChatMessage> {
     if (IS_MOCK_MODE) {
@@ -361,8 +375,25 @@ export const api = {
           callbacks?.onThinkingDelta?.(frame.delta);
         } else if (frame.type === 'content') {
           callbacks?.onContentDelta?.(frame.delta);
+        } else if (frame.type === 'workflow_step') {
+          callbacks?.onWorkflowStep?.(frame.step);
+        } else if (frame.type === 'tool_start') {
+          callbacks?.onToolStart?.(frame);
+        } else if (frame.type === 'tool_output') {
+          callbacks?.onToolOutput?.(frame);
+        } else if (frame.type === 'artifact') {
+          callbacks?.onArtifact?.(frame.artifact);
         }
-      }
+      },
+      callbacks?.signal
+    );
+  },
+
+  cancelChatStream(sessionId: string): Promise<void> {
+    if (IS_MOCK_MODE) return Promise.resolve();
+    return requestJson<void>(
+      `/sessions/${encodeURIComponent(sessionId)}/chat/cancel`,
+      { method: 'POST' }
     );
   },
 
@@ -806,6 +837,31 @@ export const api = {
     );
   },
 
+  getQaSandboxStatus(): Promise<QaSandboxRuntimeStatus> {
+    if (IS_MOCK_MODE) return mockAdapter.getQaSandboxStatus();
+    return requestJson<QaSandboxRuntimeStatus>('/addons/qa-sandbox', { cache: 'no-store' });
+  },
+
+  streamDownloadQaSandbox(
+    onProgress?: (progress: Aec3DownloadProgress) => void
+  ): Promise<boolean> {
+    if (IS_MOCK_MODE) return mockAdapter.streamDownloadQaSandbox(onProgress);
+    return requestSse<boolean>(
+      '/addons/qa-sandbox/download/stream',
+      undefined,
+      (frame) => {
+        if (frame.type === 'progress') {
+          onProgress?.({
+            stage: frame.stage === 'installing' ? 'downloading' : (frame.stage as Aec3DownloadProgress['stage']),
+            downloadedBytes: frame.downloadedBytes,
+            totalBytes: frame.totalBytes,
+            percent: frame.percent,
+          });
+        }
+      }
+    );
+  },
+
   // ---------------- WebRTC AEC3 组件与系统音频源 ----------------
   getAec3AddonStatus(): Promise<Aec3AddonStatus> {
     if (IS_MOCK_MODE) return mockAdapter.getAec3AddonStatus();
@@ -841,8 +897,8 @@ export const api = {
   checkAppUpdates(force = false): Promise<UpdateCheckResult> {
     if (IS_MOCK_MODE) {
       return Promise.resolve({
-        currentVersion: '0.1.14',
-        latestVersion: '0.1.14',
+        currentVersion: '0.1.15',
+        latestVersion: '0.1.15',
         hasUpdate: false,
         releaseTitle: '',
         releaseNotes: '',

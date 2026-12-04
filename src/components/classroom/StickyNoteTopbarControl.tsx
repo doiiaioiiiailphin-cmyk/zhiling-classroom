@@ -393,8 +393,8 @@ export const StickyNoteTopbarControl: React.FC = React.memo(() => {
             onClick={() => void handleQuickCreate()}
             className="h-full px-2.5 inline-flex items-center gap-1 text-[#6F5414] hover:bg-[#F7F0D6] active:scale-[0.97] transition-colors cursor-pointer"
           >
-            <StickyNote className="w-[17px] h-[17px] shrink-0" strokeWidth={1.9} />
-            <Plus className="w-3.5 h-3.5 -ml-0.5 shrink-0" strokeWidth={2.2} />
+            <StickyNote className="w-[18px] h-[18px] shrink-0" strokeWidth={1.85} />
+            <Plus className="w-3.5 h-3.5 -ml-0.5 shrink-0" strokeWidth={2.1} />
           </button>
         </Tooltip>
 
@@ -408,7 +408,7 @@ export const StickyNoteTopbarControl: React.FC = React.memo(() => {
             type="button"
             aria-label="打开便签篓"
             {...getReferenceProps()}
-            className={`h-full px-2 inline-flex items-center gap-1 text-[14px] font-medium tabular-nums transition-colors cursor-pointer ${
+            className={`h-full ${stickyNotes.length > 0 ? 'px-2' : 'px-1.5'} inline-flex items-center justify-center gap-1 text-[14px] font-medium tabular-nums transition-colors cursor-pointer ${
               basketOpen
                 ? 'bg-[#F5EBC4] text-[#5B430C]'
                 : 'text-[#6F5414] hover:bg-[#F7F0D6]'
@@ -416,10 +416,10 @@ export const StickyNoteTopbarControl: React.FC = React.memo(() => {
           >
             {stickyNotes.length > 0 && <span>{stickyNotes.length}</span>}
             <ChevronDown
-              className={`w-3.5 h-3.5 transition-transform duration-150 ${
+              className={`w-4 h-4 transition-transform duration-150 ${
                 basketOpen ? 'rotate-180' : ''
               }`}
-              strokeWidth={2.1}
+              strokeWidth={1.9}
             />
           </button>
         </Tooltip>

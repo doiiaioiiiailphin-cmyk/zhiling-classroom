@@ -35,16 +35,37 @@ class ImageInput:
 
 
 @dataclass(frozen=True)
+class ToolSpec:
+    name: str
+    description: str
+    parameters: dict
+
+
+@dataclass(frozen=True)
+class ToolCall:
+    id: str
+    name: str
+    arguments_json: str
+    thought_signature: str | None = None
+
+
+@dataclass(frozen=True)
 class Turn:
-    role: Literal["user", "assistant"]
+    role: Literal["user", "assistant", "tool"]
     content: str
     images: tuple[ImageInput, ...] = ()
+    tool_calls: tuple[ToolCall, ...] = ()
+    tool_call_id: str | None = None
+    tool_name: str | None = None
+    thinking: str | None = None
+    thinking_signature: str | None = None
 
 
 @dataclass(frozen=True)
 class StreamDelta:
-    kind: Literal["thinking", "content"]
-    text: str
+    kind: Literal["thinking", "thinking_signature", "content", "tool_call"]
+    text: str = ""
+    tool_call: ToolCall | None = None
 
 
 @dataclass(frozen=True)
@@ -257,8 +278,30 @@ class LLMClientAdapter(ABC):
         self, model_id: str, system: str, turns: list[Turn], schema: type[WireModel] | None,
         *, session_id: str | None = None, thinking: ThinkingLevel | None = None,
         max_output_tokens: int | None = None,
+        tools: list[ToolSpec] | None = None,
     ) -> AsyncIterator[StreamDelta]:
         ...
+
+    def supports_native_tools(self) -> bool:
+        return True
+
+    async def stream_with_tools(
+        self, model_id: str, system: str, turns: list[Turn], tools: list[ToolSpec],
+        *, session_id: str | None = None, thinking: ThinkingLevel | None = None,
+        max_output_tokens: int | None = None,
+    ) -> AsyncIterator[StreamDelta]:
+        if not self.supports_native_tools():
+            raise AppError(400, "TOOLS_UNSUPPORTED", "当前模型供应商不支持原生工具调用")
+        try:
+            async for delta in self.stream_raw(
+                model_id, system, turns, None,
+                session_id=session_id, thinking=thinking,
+                max_output_tokens=max_output_tokens, tools=tools,
+            ):
+                if delta.text or delta.tool_call is not None:
+                    yield delta
+        except (KeyError, IndexError, TypeError, AttributeError):
+            raise invalid_response() from None
 
     async def generate(
         self, model_id: str, system: str, turns: list[Turn], schema: type[WireModel] | None,
@@ -393,6 +436,26 @@ class OpenAIChat(LLMClientAdapter):
 
     @staticmethod
     def _encode_turn(turn: Turn) -> dict:
+        if turn.role == "tool":
+            return {
+                "role": "tool",
+                "tool_call_id": turn.tool_call_id or "",
+                "content": turn.content,
+            }
+        if turn.role == "assistant" and turn.tool_calls:
+            msg: dict = {
+                "role": "assistant",
+                "content": turn.content or None,
+                "tool_calls": [
+                    {
+                        "id": tc.id,
+                        "type": "function",
+                        "function": {"name": tc.name, "arguments": tc.arguments_json or "{}"},
+                    }
+                    for tc in turn.tool_calls
+                ],
+            }
+            return msg
         if not turn.images:
             return {"role": turn.role, "content": turn.content}
         parts: list[dict] = [{"type": "text", "text": turn.content}]
@@ -406,6 +469,7 @@ class OpenAIChat(LLMClientAdapter):
     def _build_payload(
         self, model_id: str, system: str, turns: list[Turn],
         *, effort: str | None, resp_format: dict | None, max_out: int, stream: bool = False,
+        tools: list[ToolSpec] | None = None,
     ) -> dict:
         limit_key = "max_tokens" if self.compatible else "max_completion_tokens"
         payload: dict = {
@@ -420,6 +484,19 @@ class OpenAIChat(LLMClientAdapter):
             payload["reasoning_effort"] = effort
         if resp_format is not None:
             payload["response_format"] = resp_format
+        if tools:
+            payload["tools"] = [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": tool.name,
+                        "description": tool.description,
+                        "parameters": tool.parameters,
+                    },
+                }
+                for tool in tools
+            ]
+            payload["tool_choice"] = "auto"
         if stream:
             payload["stream"] = True
         return payload
@@ -526,14 +603,15 @@ class OpenAIChat(LLMClientAdapter):
 
     async def stream_raw(
         self, model_id, system, turns, schema, *, session_id: str | None = None, thinking: ThinkingLevel | None = None,
-        max_output_tokens: int | None = None,
+        max_output_tokens: int | None = None, tools: list[ToolSpec] | None = None,
     ) -> AsyncIterator[StreamDelta]:
         url = route(self.base_url, "chat/completions")
         headers = self.request_headers(session_id=session_id)
         attempts = self._attempt_configs(model_id, schema, thinking, max_output_tokens=max_output_tokens)
         for idx, (effort, resp_format, max_out) in enumerate(attempts):
             request = self._build_payload(
-                model_id, system, turns, effort=effort, resp_format=resp_format, max_out=max_out, stream=True,
+                model_id, system, turns, effort=effort, resp_format=resp_format,
+                max_out=max_out, stream=True, tools=tools,
             )
             try:
                 async with self.client.stream("POST", url, headers=headers, json=request) as response:
@@ -541,6 +619,7 @@ class OpenAIChat(LLMClientAdapter):
                         await response.aread()
                         raise UpstreamRejected(response.status_code, extract_error_detail(response, headers))
                     splitter = ThinkTagSplitter()
+                    tool_acc: dict[int, dict[str, str]] = {}
                     async for event in iter_sse_json(response):
                         if "error" in event and event["error"]:
                             err = event["error"]
@@ -561,10 +640,36 @@ class OpenAIChat(LLMClientAdapter):
                         if isinstance(c_chunk, str) and c_chunk:
                             for piece in splitter.feed(c_chunk):
                                 yield piece
+                        tc_deltas = delta.get("tool_calls") or []
+                        if isinstance(tc_deltas, list) and tc_deltas:
+                            splitter.disable()
+                            for item in tc_deltas:
+                                if not isinstance(item, dict):
+                                    continue
+                                tc_idx = int(item.get("index", 0) or 0)
+                                slot = tool_acc.setdefault(tc_idx, {"id": "", "name": "", "args": ""})
+                                if isinstance(item.get("id"), str) and item["id"]:
+                                    slot["id"] = item["id"]
+                                fn = item.get("function") or {}
+                                if isinstance(fn.get("name"), str) and fn["name"]:
+                                    slot["name"] += fn["name"]
+                                if isinstance(fn.get("arguments"), str) and fn["arguments"]:
+                                    slot["args"] += fn["arguments"]
                         if choice.get("finish_reason") == "length":
                             raise AppError(502, "PROVIDER_TRUNCATED_OUTPUT", "模型输出超过长度限制")
                     for piece in splitter.flush():
                         yield piece
+                    for tc_idx in sorted(tool_acc):
+                        slot = tool_acc[tc_idx]
+                        if slot["name"]:
+                            yield StreamDelta(
+                                "tool_call",
+                                tool_call=ToolCall(
+                                    id=slot["id"] or f"call_{tc_idx}_{uuid4().hex[:8]}",
+                                    name=slot["name"],
+                                    arguments_json=slot["args"] or "{}",
+                                ),
+                            )
                     return
             except UpstreamRejected as error:
                 if idx + 1 >= len(attempts) or error.upstream_status not in (400, 422):
@@ -582,6 +687,9 @@ class OpenAICompatible(OpenAIChat):
 class OpenCodeFree(LLMClientAdapter):
     def __init__(self, bridge: OpenCodeBridge):
         self.bridge = bridge
+
+    def supports_native_tools(self) -> bool:
+        return False
 
     async def list_models(self) -> list[str]:
         return await self.bridge.models(refresh=True)
@@ -602,8 +710,9 @@ class OpenCodeFree(LLMClientAdapter):
     async def stream_raw(
         self, model_id: str, system: str, turns: list[Turn], schema: type[WireModel] | None,
         *, session_id: str | None = None, thinking: ThinkingLevel | None = None,
-        max_output_tokens: int | None = None,
+        max_output_tokens: int | None = None, tools: list[ToolSpec] | None = None,
     ) -> AsyncIterator[StreamDelta]:
+        _ = tools
         result = await self.generate_full(
             model_id, system, turns, schema,
             session_id=session_id, thinking=thinking, max_output_tokens=max_output_tokens,
@@ -683,6 +792,54 @@ class AnthropicMessages(LLMClientAdapter):
         blocks.append({"type": "text", "text": turn.content})
         return {"role": turn.role, "content": blocks}
 
+    @classmethod
+    def _encode_anthropic_turns(cls, turns: list[Turn]) -> list[dict]:
+        encoded: list[dict] = []
+        pending_tool_blocks: list[dict] = []
+
+        def flush_tools():
+            if pending_tool_blocks:
+                encoded.append({"role": "user", "content": list(pending_tool_blocks)})
+                pending_tool_blocks.clear()
+
+        for turn in turns:
+            if turn.role == "tool":
+                pending_tool_blocks.append({
+                    "type": "tool_result",
+                    "tool_use_id": turn.tool_call_id or "",
+                    "content": turn.content,
+                })
+                continue
+            flush_tools()
+            if turn.role == "assistant" and (turn.tool_calls or (turn.thinking and turn.thinking_signature)):
+                blocks: list[dict] = []
+                if turn.thinking and turn.thinking_signature:
+                    blocks.append({
+                        "type": "thinking",
+                        "thinking": turn.thinking,
+                        "signature": turn.thinking_signature,
+                    })
+                if turn.content:
+                    blocks.append({"type": "text", "text": turn.content})
+                for tc in turn.tool_calls:
+                    try:
+                        parsed_in = json.loads(tc.arguments_json or "{}")
+                        if not isinstance(parsed_in, dict):
+                            parsed_in = {}
+                    except ValueError:
+                        parsed_in = {}
+                    blocks.append({
+                        "type": "tool_use",
+                        "id": tc.id,
+                        "name": tc.name,
+                        "input": parsed_in,
+                    })
+                encoded.append({"role": "assistant", "content": blocks or [{"type": "text", "text": ""}]})
+                continue
+            encoded.append(cls._encode_anthropic_turn(turn))
+        flush_tools()
+        return encoded
+
     async def generate_full(
         self, model_id, system, turns, schema, *, session_id: str | None = None, thinking: ThinkingLevel | None = None,
         max_output_tokens: int | None = None,
@@ -696,7 +853,7 @@ class AnthropicMessages(LLMClientAdapter):
                 "model": model_id,
                 "max_tokens": max_toks,
                 "system": system,
-                "messages": [self._encode_anthropic_turn(turn) for turn in turns],
+                "messages": self._encode_anthropic_turns(turns),
             }
             if think_cfg is not None:
                 request["thinking"] = think_cfg
@@ -721,7 +878,7 @@ class AnthropicMessages(LLMClientAdapter):
 
     async def stream_raw(
         self, model_id, system, turns, schema, *, session_id: str | None = None, thinking: ThinkingLevel | None = None,
-        max_output_tokens: int | None = None,
+        max_output_tokens: int | None = None, tools: list[ToolSpec] | None = None,
     ) -> AsyncIterator[StreamDelta]:
         url = route(self.base_url, "messages", "v1")
         headers = self.request_headers(session_id=session_id)
@@ -732,7 +889,7 @@ class AnthropicMessages(LLMClientAdapter):
                 "max_tokens": max_toks,
                 "stream": True,
                 "system": system,
-                "messages": [self._encode_anthropic_turn(turn) for turn in turns],
+                "messages": self._encode_anthropic_turns(turns),
             }
             if think_cfg is not None:
                 request["thinking"] = think_cfg
@@ -740,23 +897,60 @@ class AnthropicMessages(LLMClientAdapter):
                 request["output_config"] = {
                     "format": {"type": "json_schema", "schema": output_schema(schema)}
                 }
+            if tools:
+                request["tools"] = [
+                    {
+                        "name": tool.name,
+                        "description": tool.description,
+                        "input_schema": tool.parameters,
+                    }
+                    for tool in tools
+                ]
             try:
                 async with self.client.stream("POST", url, headers=headers, json=request) as response:
                     if not response.is_success:
                         await response.aread()
                         raise UpstreamRejected(response.status_code, extract_error_detail(response, headers))
+                    active_blocks: dict[int, dict[str, str]] = {}
                     async for event in iter_sse_json(response):
                         kind = event.get("type")
                         if kind == "error":
                             err = event.get("error") or {}
                             raise AppError(502, "PROVIDER_REQUEST_FAILED", err.get("message") or "Anthropic 流式响应错误")
-                        if kind == "content_block_delta":
+                        if kind == "content_block_start":
+                            cb = event.get("content_block") or {}
+                            b_idx = int(event.get("index", 0) or 0)
+                            if cb.get("type") == "tool_use":
+                                active_blocks[b_idx] = {
+                                    "id": str(cb.get("id") or f"toolu_{uuid4().hex[:10]}"),
+                                    "name": str(cb.get("name") or ""),
+                                    "args": "",
+                                }
+                        elif kind == "content_block_delta":
                             delta = event.get("delta") or {}
                             d_type = delta.get("type")
+                            b_idx = int(event.get("index", 0) or 0)
                             if d_type == "thinking_delta" and isinstance(delta.get("thinking"), str):
                                 yield StreamDelta("thinking", delta["thinking"])
+                            elif d_type == "signature_delta" and isinstance(delta.get("signature"), str):
+                                yield StreamDelta("thinking_signature", delta["signature"])
                             elif d_type == "text_delta" and isinstance(delta.get("text"), str):
                                 yield StreamDelta("content", delta["text"])
+                            elif d_type == "input_json_delta" and isinstance(delta.get("partial_json"), str):
+                                if b_idx in active_blocks:
+                                    active_blocks[b_idx]["args"] += delta["partial_json"]
+                        elif kind == "content_block_stop":
+                            b_idx = int(event.get("index", 0) or 0)
+                            blk = active_blocks.pop(b_idx, None)
+                            if blk and blk.get("name"):
+                                yield StreamDelta(
+                                    "tool_call",
+                                    tool_call=ToolCall(
+                                        id=blk["id"],
+                                        name=blk["name"],
+                                        arguments_json=blk["args"] or "{}",
+                                    ),
+                                )
                         elif kind == "message_delta":
                             if (event.get("delta") or {}).get("stop_reason") == "max_tokens":
                                 raise AppError(502, "PROVIDER_TRUNCATED_OUTPUT", "模型输出超过长度限制")
@@ -824,7 +1018,7 @@ class GeminiContent(LLMClientAdapter):
 
     def _build_gemini_body(
         self, system: str, turns: list[Turn], schema: type[WireModel] | None,
-        think_cfg: dict | None, max_toks: int,
+        think_cfg: dict | None, max_toks: int, tools: list[ToolSpec] | None = None,
     ) -> dict:
         config: dict = {"maxOutputTokens": max_toks}
         if think_cfg is not None:
@@ -832,20 +1026,66 @@ class GeminiContent(LLMClientAdapter):
         if schema is not None:
             config["responseMimeType"] = "application/json"
             config["responseSchema"] = output_schema(schema, gemini=True)
-        def encode_gemini_parts(turn: Turn) -> list[dict]:
-            parts: list[dict] = [{"text": turn.content}]
+
+        contents: list[dict] = []
+        pending_tool_parts: list[dict] = []
+
+        def flush_tools():
+            if pending_tool_parts:
+                contents.append({"role": "user", "parts": list(pending_tool_parts)})
+                pending_tool_parts.clear()
+
+        for turn in turns:
+            if turn.role == "tool":
+                pending_tool_parts.append({
+                    "functionResponse": {
+                        "name": turn.tool_name or "tool",
+                        "response": {"output": turn.content},
+                    }
+                })
+                continue
+            flush_tools()
+            parts: list[dict] = []
+            if turn.content:
+                parts.append({"text": turn.content})
             for img in turn.images:
                 parts.append({"inlineData": {"mimeType": img.mime_type, "data": img.data_b64}})
-            return parts
+            for tc in turn.tool_calls:
+                try:
+                    args_obj = json.loads(tc.arguments_json or "{}")
+                    if not isinstance(args_obj, dict):
+                        args_obj = {}
+                except ValueError:
+                    args_obj = {}
+                fc_part: dict = {"functionCall": {"name": tc.name, "args": args_obj}}
+                if tc.thought_signature:
+                    fc_part["thoughtSignature"] = tc.thought_signature
+                parts.append(fc_part)
+            if not parts:
+                parts = [{"text": ""}]
+            contents.append({
+                "role": "model" if turn.role == "assistant" else "user",
+                "parts": parts,
+            })
+        flush_tools()
 
-        return {
+        body: dict = {
             "systemInstruction": {"parts": [{"text": system}]},
-            "contents": [
-                {"role": "model" if turn.role == "assistant" else "user", "parts": encode_gemini_parts(turn)}
-                for turn in turns
-            ],
+            "contents": contents,
             "generationConfig": config,
         }
+        if tools:
+            body["tools"] = [{
+                "functionDeclarations": [
+                    {
+                        "name": tool.name,
+                        "description": tool.description,
+                        "parameters": tool.parameters,
+                    }
+                    for tool in tools
+                ]
+            }]
+        return body
 
     async def generate_full(
         self, model_id, system, turns, schema, *, session_id: str | None = None, thinking: ThinkingLevel | None = None,
@@ -876,14 +1116,14 @@ class GeminiContent(LLMClientAdapter):
 
     async def stream_raw(
         self, model_id, system, turns, schema, *, session_id: str | None = None, thinking: ThinkingLevel | None = None,
-        max_output_tokens: int | None = None,
+        max_output_tokens: int | None = None, tools: list[ToolSpec] | None = None,
     ) -> AsyncIterator[StreamDelta]:
         model = quote(model_id.removeprefix("models/"), safe="")
         url = with_params(route(self.base_url, f"models/{model}:streamGenerateContent", "v1beta"), {"alt": "sse"})
         headers = self.request_headers(session_id=session_id)
         attempts = self._thinking_attempts(thinking, max_output_tokens)
         for idx, (think_cfg, max_toks) in enumerate(attempts):
-            payload = self._build_gemini_body(system, turns, schema, think_cfg, max_toks)
+            payload = self._build_gemini_body(system, turns, schema, think_cfg, max_toks, tools=tools)
             try:
                 async with self.client.stream("POST", url, headers=headers, json=payload) as response:
                     if not response.is_success:
@@ -902,6 +1142,17 @@ class GeminiContent(LLMClientAdapter):
                                     yield StreamDelta("thinking", txt)
                                 else:
                                     yield StreamDelta("content", txt)
+                            fc = part.get("functionCall")
+                            if isinstance(fc, dict) and fc.get("name"):
+                                yield StreamDelta(
+                                    "tool_call",
+                                    tool_call=ToolCall(
+                                        id=f"gem_{uuid4().hex[:10]}",
+                                        name=str(fc["name"]),
+                                        arguments_json=json.dumps(fc.get("args") or {}, ensure_ascii=False),
+                                        thought_signature=part.get("thoughtSignature") if isinstance(part.get("thoughtSignature"), str) else None,
+                                    ),
+                                )
                         if candidate.get("finishReason") == "MAX_TOKENS":
                             raise AppError(502, "PROVIDER_TRUNCATED_OUTPUT", "模型输出超过长度限制")
                     return

@@ -40,7 +40,7 @@ const SpeakerAecIcon: React.FC<{ className?: string }> = ({ className }) => (
     viewBox="0 0 24 24"
     fill="none"
     stroke="currentColor"
-    strokeWidth={2}
+    strokeWidth={1.85}
     strokeLinecap="round"
     strokeLinejoin="round"
     aria-hidden="true"
@@ -173,9 +173,9 @@ export const AudioSourceControl: React.FC = React.memo(() => {
             className="h-full px-2.5 flex items-center gap-1.5 hover:bg-[#F2F3F5]/80 transition-colors cursor-pointer"
           >
             {micEnabled ? (
-              <Mic className="w-[18px] h-[18px] text-[#1456F0]" />
+              <Mic className="w-[18px] h-[18px] text-[#1456F0]" strokeWidth={1.85} />
             ) : (
-              <MicOff className="w-[18px] h-[18px] text-[#D83931]" />
+              <MicOff className="w-[18px] h-[18px] text-[#D83931]" strokeWidth={1.85} />
             )}
             {isRecording && micEnabled && <MiniLevelBars percent={micMeterPercent} />}
           </button>
@@ -201,6 +201,7 @@ export const AudioSourceControl: React.FC = React.memo(() => {
           >
             <ChevronDown
               className={`w-4 h-4 transition-transform duration-150 ${micOpen ? 'rotate-180' : ''}`}
+              strokeWidth={1.9}
             />
           </button>
         </Tooltip>
@@ -231,11 +232,11 @@ export const AudioSourceControl: React.FC = React.memo(() => {
             className="h-full px-2.5 flex items-center gap-1.5 hover:bg-[#F2F3F5]/80 transition-colors cursor-pointer"
           >
             {!systemAudioEnabled ? (
-              <VolumeX className="w-[18px] h-[18px] text-[#D83931]" />
+              <VolumeX className="w-[18px] h-[18px] text-[#D83931]" strokeWidth={1.85} />
             ) : aec3DualActive ? (
               <SpeakerAecIcon className="w-[18px] h-[18px] text-[#1456F0]" />
             ) : (
-              <Volume2 className="w-[18px] h-[18px] text-[#1456F0]" />
+              <Volume2 className="w-[18px] h-[18px] text-[#1456F0]" strokeWidth={1.85} />
             )}
             {isRecording && systemAudioEnabled && <MiniLevelBars percent={sysMeterPercent} />}
           </button>
@@ -261,6 +262,7 @@ export const AudioSourceControl: React.FC = React.memo(() => {
           >
             <ChevronDown
               className={`w-4 h-4 transition-transform duration-150 ${sysOpen ? 'rotate-180' : ''}`}
+              strokeWidth={1.9}
             />
           </button>
         </Tooltip>

@@ -54,6 +54,10 @@ import { Tooltip } from '../ui/Tooltip';
 import { AudioPlaybackBar } from './AudioPlaybackBar';
 import { HighlightedText } from './HighlightedText';
 import { KnowledgeBubblePopover } from './KnowledgeBubblePopover';
+import {
+  SegmentQuickScrollbar,
+  type QuickSegmentItem,
+} from './SegmentQuickScrollbar';
 
 type TranscriptUtterance = KnowledgeSegment['utterances'][number];
 
@@ -1104,6 +1108,10 @@ export const TranscriptPanel: React.FC = React.memo(() => {
     segmentId: string | null;
     utteranceId: string | null;
   }>({ segmentId: null, utteranceId: null });
+  const [activeSegmentId, setActiveSegmentId] = useState<string | null>(null);
+  const activeSegRafRef = useRef<number | null>(null);
+  const quickJumpRefineRafRef = useRef<number | null>(null);
+  const suppressActiveSyncUntilRef = useRef<number>(0);
   const [mobileActionTarget, setMobileActionTarget] = useState<{
     utterance: TranscriptUtterance;
     displayedText: string;
@@ -1284,6 +1292,68 @@ export const TranscriptPanel: React.FC = React.memo(() => {
     gap: 0,
     overscanPx: 750,
   });
+
+  const quickSegmentItems = useMemo<QuickSegmentItem[]>(() => {
+    const seen = new Set<string>();
+    const list: QuickSegmentItem[] = [];
+    renderedSegments.forEach((row, idx) => {
+      if (!row.isFirstChunk || seen.has(row.segment.id)) return;
+      seen.add(row.segment.id);
+      const seg = row.segment;
+      const corePreview = seg.detailedExplanation?.corePoints?.[0]?.trim();
+      const firstUtt = row.visibleUtterances.find((u) => {
+        const txt = (enableCorrection && u.isRefined ? u.refinedText : u.rawText).trim();
+        return txt.length > 0;
+      });
+      const firstUttText = firstUtt
+        ? (enableCorrection && firstUtt.isRefined ? firstUtt.refinedText : firstUtt.rawText).trim()
+        : '';
+      const rawPreview = corePreview || firstUttText;
+      list.push({
+        segmentId: seg.id,
+        orderIndex: seg.orderIndex,
+        topicTitle: seg.topicTitle,
+        previewText: rawPreview.length > 96 ? `${rawPreview.slice(0, 96)}…` : rawPreview,
+        firstTimestampText: firstUtt?.timestampText ?? seg.utterances[0]?.timestampText,
+        firstChunkIndex: idx,
+        hasBookmark: seg.utterances.some((u) => u.isBookmarked),
+      });
+    });
+    return list;
+  }, [renderedSegments, enableCorrection]);
+
+  useEffect(() => {
+    if (quickSegmentItems.length === 0) {
+      setActiveSegmentId(null);
+      return;
+    }
+    setActiveSegmentId((prev) =>
+      prev && quickSegmentItems.some((item) => item.segmentId === prev)
+        ? prev
+        : quickSegmentItems[0].segmentId
+    );
+  }, [quickSegmentItems]);
+
+  const scheduleSyncActiveSegment = useCallback(() => {
+    if (activeSegRafRef.current !== null) return;
+    activeSegRafRef.current = window.requestAnimationFrame(() => {
+      activeSegRafRef.current = null;
+      if (performance.now() < suppressActiveSyncUntilRef.current) return;
+      const container = scrollRef.current;
+      if (!container || quickSegmentItems.length === 0) return;
+      const maxTop = Math.max(0, container.scrollHeight - container.clientHeight);
+      if (maxTop > 24 && maxTop - container.scrollTop <= 24) {
+        const lastId = quickSegmentItems[quickSegmentItems.length - 1].segmentId;
+        setActiveSegmentId((prev) => (prev === lastId ? prev : lastId));
+        return;
+      }
+      const anchor = getAnchorAtScrollTop(container.scrollTop + 48);
+      const segId = anchor ? renderedSegments[anchor.index]?.segment.id : undefined;
+      if (segId) {
+        setActiveSegmentId((prev) => (prev === segId ? prev : segId));
+      }
+    });
+  }, [getAnchorAtScrollTop, quickSegmentItems, renderedSegments, scrollRef]);
 
   // 按当前可见列表顺序展平所有转写记录，供虚拟列表安全的框选与 Shift 连选使用
   const { orderedUtterances, orderedIds, idToIndex } = useMemo(() => {
@@ -1500,8 +1570,52 @@ export const TranscriptPanel: React.FC = React.memo(() => {
       window.cancelAnimationFrame(utteranceRefineRafRef.current);
       utteranceRefineRafRef.current = null;
     }
+    if (quickJumpRefineRafRef.current !== null) {
+      window.cancelAnimationFrame(quickJumpRefineRafRef.current);
+      quickJumpRefineRafRef.current = null;
+    }
     cancelPendingRestore();
   }, [cancelPendingRestore]);
+
+  const handleQuickJumpSegment = useCallback(
+    (item: QuickSegmentItem) => {
+      cancelPendingRestore();
+      cancelPendingFocusRefine();
+      suppressActiveSyncUntilRef.current = performance.now() + 260;
+      setActiveSegmentId(item.segmentId);
+      scrollToIndexInstant(item.firstChunkIndex, 0);
+
+      quickJumpRefineRafRef.current = window.requestAnimationFrame(() => {
+        quickJumpRefineRafRef.current = null;
+        const container = scrollRef.current;
+        if (!container) return;
+        const row = renderedSegments[item.firstChunkIndex];
+        if (!row) return;
+        const segEl = container.querySelector<HTMLElement>(
+          `[data-virtual-key="${CSS.escape(row.chunkKey)}"]`
+        );
+        if (segEl) {
+          const containerTop = container.getBoundingClientRect().top;
+          const delta = segEl.getBoundingClientRect().top - containerTop - 12;
+          if (Math.abs(delta) >= 3) {
+            const maxTop = Math.max(0, container.scrollHeight - container.clientHeight);
+            container.scrollTop = Math.max(0, Math.min(maxTop, container.scrollTop + delta));
+            notifyScroll();
+          }
+        }
+      });
+
+      setFocusedIds({ segmentId: item.segmentId, utteranceId: null });
+      if (focusTimerRef.current !== null) {
+        window.clearTimeout(focusTimerRef.current);
+      }
+      focusTimerRef.current = window.setTimeout(() => {
+        focusTimerRef.current = null;
+        setFocusedIds({ segmentId: null, utteranceId: null });
+      }, 1600);
+    },
+    [cancelPendingFocusRefine, cancelPendingRestore, notifyScroll, renderedSegments, scrollRef, scrollToIndexInstant]
+  );
 
   const flushSavedTranscriptScroll = useCallback(() => {
     if (saveScrollTimerRef.current !== null) {
@@ -1732,6 +1846,14 @@ export const TranscriptPanel: React.FC = React.memo(() => {
       if (utteranceRefineRafRef.current !== null) {
         window.cancelAnimationFrame(utteranceRefineRafRef.current);
         utteranceRefineRafRef.current = null;
+      }
+      if (activeSegRafRef.current !== null) {
+        window.cancelAnimationFrame(activeSegRafRef.current);
+        activeSegRafRef.current = null;
+      }
+      if (quickJumpRefineRafRef.current !== null) {
+        window.cancelAnimationFrame(quickJumpRefineRafRef.current);
+        quickJumpRefineRafRef.current = null;
       }
       cancelPendingRestore();
     };
@@ -2293,6 +2415,7 @@ export const TranscriptPanel: React.FC = React.memo(() => {
           onScroll={() => {
             notifyScroll();
             captureCurrentTranscriptScroll();
+            scheduleSyncActiveSegment();
             syncSelectionOnScroll();
             if (selectionBar) setSelectionBar(null);
           }}
@@ -2303,8 +2426,10 @@ export const TranscriptPanel: React.FC = React.memo(() => {
             viewport.isCompactWidth
               ? batchDeleteMode
                 ? 'px-3.5 pt-4 pb-6'
-                : 'px-3.5 pt-4 pb-24'
-              : 'px-5 py-5'
+                : 'pl-3.5 pr-8 pt-4 pb-24'
+              : batchDeleteMode || quickSegmentItems.length === 0
+                ? 'px-5 py-5'
+                : 'pl-5 pr-10 py-5'
           }`}
         >
         <div ref={transcriptOverscroll.contentRef} className="min-h-full flex flex-col">
@@ -2432,6 +2557,14 @@ export const TranscriptPanel: React.FC = React.memo(() => {
               </div>
             </div>
           )}
+
+        {/* 右侧知识点快速跳转指示条（每条横杠对应一段知识点，悬停/拖动浮现名称摘要卡） */}
+        <SegmentQuickScrollbar
+          items={quickSegmentItems}
+          activeSegmentId={activeSegmentId}
+          hidden={batchDeleteMode}
+          onJumpToSegment={handleQuickJumpSegment}
+        />
       </div>
 
       {/* 手机窄屏底部固定批量删除操作条（贴合 Android 安全区，不与右下角悬浮按钮冲突） */}
