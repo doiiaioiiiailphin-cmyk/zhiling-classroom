@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+import shutil
 import subprocess
 import threading
 import time
@@ -127,6 +128,27 @@ def _get_ns_window(win_obj):
     return getattr(win_obj, "native", None)
 
 
+def _is_wkwebview(view) -> bool:
+    """Detect WKWebView instances including pywebview Cocoa's WebKitHost subclass."""
+    if view is None:
+        return False
+    cls_name = type(view).__name__
+    if "WKWebView" in cls_name or "WebKitHost" in cls_name:
+        return True
+    try:
+        import WebKit  # type: ignore
+
+        wk_cls = getattr(WebKit, "WKWebView", None)
+        if wk_cls is not None:
+            if isinstance(view, wk_cls):
+                return True
+            if hasattr(view, "isKindOfClass_") and bool(view.isKindOfClass_(wk_cls)):
+                return True
+    except Exception:
+        pass
+    return False
+
+
 def _find_wkwebviews(ns_window) -> list[object]:
     found: list[object] = []
     try:
@@ -136,8 +158,7 @@ def _find_wkwebviews(ns_window) -> list[object]:
         queue = [content_view]
         while queue:
             view = queue.pop(0)
-            cls_name = type(view).__name__
-            if "WKWebView" in cls_name:
+            if _is_wkwebview(view):
                 found.append(view)
             try:
                 for sub in list(view.subviews() or []):
@@ -147,6 +168,89 @@ def _find_wkwebviews(ns_window) -> list[object]:
     except Exception:
         pass
     return found
+
+
+def purge_macos_disk_caches(
+    bundle_id: str = "com.zhiling.classroom.desktop",
+    *,
+    home_dir: Path | None = None,
+) -> list[str]:
+    """清理 macOS Caches / HTTPStorages 及所有 WKWebView NetworkCache 目录，保留 LocalStorage / IndexedDB / Cookies。"""
+    base = Path(home_dir) if home_dir is not None else Path.home()
+    targets: list[Path] = [
+        base / "Library" / "Caches" / bundle_id,
+        base / "Library" / "HTTPStorages" / bundle_id,
+    ]
+    website_data = base / "Library" / "WebKit" / bundle_id / "WebsiteData"
+    if website_data.is_dir():
+        try:
+            for item in website_data.rglob("NetworkCache"):
+                if item.is_dir():
+                    targets.append(item)
+        except OSError:
+            pass
+
+    removed: list[str] = []
+    seen: set[Path] = set()
+    for target in targets:
+        resolved = target.resolve() if target.exists() else target
+        if resolved in seen or not target.exists():
+            continue
+        seen.add(resolved)
+        shutil.rmtree(target, ignore_errors=True)
+        removed.append(str(target))
+    return removed
+
+
+def patch_macos_pywebview_no_cache() -> bool:
+    """禁用 NSURLCache 持久化缓存，并为本地 127.0.0.1/localhost 加载强制忽略本地 HTTP 缓存。"""
+    try:
+        import Foundation  # type: ignore
+
+        try:
+            cache = Foundation.NSURLCache.sharedURLCache()
+            if cache is not None:
+                cache.setMemoryCapacity_(0)
+                cache.setDiskCapacity_(0)
+                cache.removeAllCachedResponses()
+        except Exception:
+            pass
+
+        from PyObjCTools import AppHelper  # type: ignore
+        import webview.platforms.cocoa as _cocoa  # type: ignore
+
+        browser_view_cls = getattr(_cocoa, "BrowserView", None)
+        if browser_view_cls is None:
+            return False
+        if getattr(browser_view_cls, "_zhiling_nocache_patched", False):
+            return True
+
+        orig_load_url = browser_view_cls.load_url
+        reload_policy = int(getattr(Foundation, "NSURLRequestReloadIgnoringLocalCacheData", 1))
+
+        def _zhiling_load_url(self, url):
+            url_str = str(url or "")
+            if url_str.startswith(("http://127.0.0.1", "http://localhost")):
+                def _load(target_url):
+                    page_url = Foundation.NSURL.URLWithString_(browser_view_cls.quote(target_url))
+                    req = Foundation.NSURLRequest.requestWithURL_cachePolicy_timeoutInterval_(
+                        page_url,
+                        reload_policy,
+                        60.0,
+                    )
+                    self.webview.loadRequest_(req)
+
+                self.url = url
+                AppHelper.callAfter(_load, url)
+                return None
+            return orig_load_url(self, url)
+
+        browser_view_cls.load_url = _zhiling_load_url
+        browser_view_cls._zhiling_nocache_patched = True
+        return True
+    except Exception as exc:
+        logger.warning("Failed to patch macOS pywebview no-cache loader: %s", exc)
+        return False
 
 
 def ensure_macos_main_menu() -> bool:
@@ -397,6 +501,11 @@ def _purge_macos_http_caches(wk_views: list[object]) -> bool:
 
         cache = Foundation.NSURLCache.sharedURLCache()
         if cache is not None:
+            try:
+                cache.setMemoryCapacity_(0)
+                cache.setDiskCapacity_(0)
+            except Exception:
+                pass
             cache.removeAllCachedResponses()
             purged = True
     except Exception:
@@ -410,6 +519,7 @@ def _purge_macos_http_caches(wk_views: list[object]) -> bool:
             "WKWebsiteDataTypeDiskCache",
             "WKWebsiteDataTypeMemoryCache",
             "WKWebsiteDataTypeFetchCache",
+            "WKWebsiteDataTypeOfflineWebApplicationCache",
         ):
             val = getattr(WebKit, attr, None)
             if val is not None:

@@ -524,7 +524,7 @@ export const SettingsModal: React.FC = () => {
     appUpdate.status === 'verifying' ||
     appUpdate.status === 'applying';
 
-  const currentVersionLabel = `v${appUpdate.info?.currentVersion || '0.1.15'}`;
+  const currentVersionLabel = `v${appUpdate.info?.currentVersion || __APP_VERSION__}`;
 
   const renderMobileSubpageContent = (section: SettingsTabKey) => {
     if (section === 'llm') {

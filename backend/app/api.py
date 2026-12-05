@@ -2,6 +2,7 @@ from collections.abc import AsyncIterator
 import json
 import logging
 from pathlib import Path
+import sys
 from typing import Annotated, Literal
 from urllib.parse import quote
 
@@ -521,6 +522,28 @@ async def download_app_update_stream(request: Request) -> StreamingResponse:
 @router.post("/updates/apply")
 async def apply_app_update(request: Request) -> Data[UpdateApplyResult]:
     return Data(data=await request.app.state.updater.apply_staged_update())
+
+
+@router.get("/desktop/runtime")
+async def desktop_runtime_info(request: Request):
+    """Return authoritative running backend version and dist fingerprint with no-store headers."""
+    from fastapi.responses import JSONResponse
+    from .version import APP_VERSION
+
+    return JSONResponse(
+        {
+            "data": {
+                "appVersion": APP_VERSION,
+                "distFingerprint": str(getattr(request.app.state, "dist_fingerprint", "") or ""),
+                "platform": sys.platform,
+            }
+        },
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+            "Pragma": "no-cache",
+            "Expires": "0",
+        },
+    )
 
 
 @router.post("/desktop/activate")

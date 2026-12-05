@@ -17,6 +17,7 @@ import { AddonDownloadModal } from './components/ui/AddonDownloadModal';
 import { NoticeToast } from './components/ui/NoticeToast';
 import { UpdateCornerPopup } from './components/ui/UpdateCornerPopup';
 import { WindowResizeHandles } from './components/ui/WindowResizeHandles';
+import { API_BASE_URL, IS_MOCK_MODE } from './services/api';
 import { classroomSocket } from './services/classroomSocket';
 import { useAppStore } from './store/useAppStore';
 import {
@@ -99,6 +100,43 @@ export const App: React.FC = () => {
     }, 2500);
     return () => window.clearTimeout(updateTimer);
   }, [initialize, checkForAppUpdates]);
+
+  // 桌面端启动自检：若 WebView 因磁盘缓存意外加载了旧版前端资源，立即带破坏缓存参数强制刷新至当前后端版本
+  useEffect(() => {
+    if (IS_MINI_OVERLAY_MODE || IS_MOCK_MODE || !isDesktopShell()) return;
+    let cancelled = false;
+    const verifyRuntimeVersion = async () => {
+      try {
+        const resp = await fetch(`${API_BASE_URL}/desktop/runtime?_t=${Date.now()}`, {
+          cache: 'no-store',
+        });
+        if (!resp.ok || cancelled) return;
+        const json = (await resp.json()) as {
+          data?: { appVersion?: string; distFingerprint?: string };
+        };
+        const serverVer = (json?.data?.appVersion || '').trim();
+        const serverFp = (json?.data?.distFingerprint || '').trim();
+        if (!serverVer || serverVer === __APP_VERSION__) return;
+        const marker = `${serverVer}:${serverFp}`;
+        const storageKey = 'zhiling:ui-reloaded-ver';
+        if (window.sessionStorage.getItem(storageKey) === marker) return;
+        window.sessionStorage.setItem(storageKey, marker);
+        const nextUrl = new URL(window.location.href);
+        nextUrl.searchParams.set('v', serverVer);
+        if (serverFp) {
+          nextUrl.searchParams.set('b', serverFp);
+        }
+        nextUrl.searchParams.set('_ts', String(Date.now()));
+        window.location.replace(nextUrl.toString());
+      } catch {
+        // ignore startup network error
+      }
+    };
+    void verifyRuntimeVersion();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // 桌面端原生宿主就绪与系统最大化/全屏状态同步
   useEffect(() => {

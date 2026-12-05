@@ -609,22 +609,51 @@ class CnbAutoUpdaterTests(unittest.TestCase):
             dmg_path=Path("/tmp/app.dmg"),
             target_app=Path("/Applications/ZhilingClassroom.app"),
             log_path=Path("/tmp/updater.log"),
+            expected_version="0.1.19",
         )
         self.assertIn("Library/Caches/com.zhiling.classroom.desktop", sh)
+        self.assertIn("Library/HTTPStorages/com.zhiling.classroom.desktop", sh)
         self.assertIn("Library/WebKit/com.zhiling.classroom.desktop/WebsiteData/NetworkCache", sh)
+        self.assertIn('find "$HOME/Library/WebKit/com.zhiling.classroom.desktop/WebsiteData" -type d -name "NetworkCache"', sh)
+        self.assertIn(".zhiling-backup-$$", sh)
+        self.assertIn('pkill -TERM -f "$TARGET_APP/Contents/MacOS/"', sh)
+        self.assertIn("chown -R", sh)
+        self.assertIn("EXPECTED_VERSION=0.1.19", sh)
+        self.assertIn("CFBundleShortVersionString", sh)
+        self.assertIn("cmp -s", sh)
+        self.assertIn("notify_update_failed", sh)
+        self.assertIn('open "$DMG_PATH"', sh)
+        self.assertIn("display dialog", sh)
         self.assertIn('open "$TARGET_APP"', sh)
+        import re
+        self.assertIsNone(re.search(r"(?:^|\s)open\s+-n(?:\s|$)", sh))
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             dist = root / "dist"
-            dist.mkdir(parents=True)
+            (dist / "assets").mkdir(parents=True)
             (dist / "index.html").write_text("<!doctype html><div id='root'>v2</div>", encoding="utf-8")
+            (dist / "assets" / "app.js").write_text("console.log('v2');", encoding="utf-8")
             with TestClient(create_app(root / "data", dist_dir=dist, serve_dist=True), base_url="http://localhost") as client:
                 r = client.get("/")
                 self.assertEqual(r.status_code, 200)
                 self.assertIn("no-store", r.headers.get("cache-control", ""))
                 self.assertIsNone(r.headers.get("etag"))
                 self.assertEqual(r.headers.get("expires"), "0")
+
+                asset_r = client.get(
+                    "/assets/app.js",
+                    headers={
+                        "If-None-Match": '"stale-etag"',
+                        "If-Modified-Since": "Wed, 21 Oct 2099 07:28:00 GMT",
+                    },
+                )
+                self.assertEqual(asset_r.status_code, 200)
+                self.assertIn("no-store", asset_r.headers.get("cache-control", ""))
+                self.assertEqual(asset_r.headers.get("pragma"), "no-cache")
+                self.assertEqual(asset_r.headers.get("expires"), "0")
+                self.assertIsNone(asset_r.headers.get("etag"))
+                self.assertIsNone(asset_r.headers.get("last-modified"))
 
 
 if __name__ == "__main__":

@@ -471,12 +471,14 @@ def build_macos_update_script(
     target_app: Path,
     log_path: Path,
     staged_meta_path: Path | None = None,
+    expected_version: str = "",
 ) -> str:
-    """生成 macOS 分离进程热更新 Shell 脚本（静默极速挂载 DMG + ditto 原子替换 + LS 注册 + 单实例重启）。"""
+    """生成 macOS 分离进程热更新 Shell 脚本（静默挂载 DMG + 强校验替换 + 全量清缓存 + 失败明确弹窗）。"""
     q_dmg = shlex.quote(str(dmg_path))
     q_target = shlex.quote(str(target_app))
     q_log = shlex.quote(str(log_path))
     q_staged = shlex.quote(str(staged_meta_path)) if staged_meta_path is not None else "''"
+    q_expected = shlex.quote((expected_version or "").strip())
     return f"""#!/bin/sh
 set -u
 
@@ -485,9 +487,12 @@ DMG_PATH={q_dmg}
 TARGET_APP={q_target}
 LOG_PATH={q_log}
 STAGED_META_PATH={q_staged}
+EXPECTED_VERSION={q_expected}
 MNT_DIR="/tmp/zhiling-update-mnt-$$"
-BACKUP_APP="${{TARGET_APP}}.zhiling-backup"
+BACKUP_APP="${{TARGET_APP}}.zhiling-backup-$$"
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+CURRENT_USER="$(id -un 2>/dev/null || true)"
+CURRENT_GROUP="$(id -gn 2>/dev/null || true)"
 
 # 清理从旧版 PyInstaller / 运行期继承的环境变量，避免新版启动读取旧路径或旧 CA 路径
 unset _MEIPASS _MEIPASS2 _PYI_ARCHIVE_FILE _PYI_APPLICATION_HOME_DIR _PYI_PARENT_PROCESS_LEVEL
@@ -505,6 +510,70 @@ cleanup_mount() {{
         hdiutil detach "$MNT_DIR" -force >/dev/null 2>&1 || true
         rmdir "$MNT_DIR" >/dev/null 2>&1 || true
     fi
+}}
+
+purge_macos_caches() {{
+    rm -rf "$HOME/Library/Caches/com.zhiling.classroom.desktop" \
+           "$HOME/Library/HTTPStorages/com.zhiling.classroom.desktop" \
+           "$HOME/Library/WebKit/com.zhiling.classroom.desktop/WebsiteData/NetworkCache" 2>/dev/null || true
+    if [ -d "$HOME/Library/WebKit/com.zhiling.classroom.desktop/WebsiteData" ]; then
+        find "$HOME/Library/WebKit/com.zhiling.classroom.desktop/WebsiteData" -type d -name "NetworkCache" -exec rm -rf {{}} + 2>/dev/null || true
+    fi
+    rm -f "$HOME/Library/Application Support/ZhilingClassroom/.last_ui_build" 2>/dev/null || true
+}}
+
+find_bundle_index() {{
+    bundle="$1"
+    for cand in \
+        "$bundle/Contents/Resources/dist/index.html" \
+        "$bundle/Contents/Frameworks/dist/index.html" \
+        "$bundle/Contents/MacOS/dist/index.html"; do
+        if [ -f "$cand" ]; then
+            printf '%s\\n' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}}
+
+verify_replaced_bundle() {{
+    if [ ! -f "$TARGET_APP/Contents/Info.plist" ]; then
+        log_msg "ERROR: Verification failed: missing $TARGET_APP/Contents/Info.plist"
+        return 1
+    fi
+    if [ -n "$EXPECTED_VERSION" ] && [ -x /usr/libexec/PlistBuddy ]; then
+        ACTUAL_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$TARGET_APP/Contents/Info.plist" 2>/dev/null || true)"
+        if [ "$ACTUAL_VER" != "$EXPECTED_VERSION" ]; then
+            log_msg "ERROR: Verification failed: CFBundleShortVersionString='$ACTUAL_VER' expected='$EXPECTED_VERSION'"
+            return 1
+        fi
+    fi
+    SRC_IDX="$(find_bundle_index "$SRC_APP" || true)"
+    DST_IDX="$(find_bundle_index "$TARGET_APP" || true)"
+    if [ -z "$SRC_IDX" ] || [ -z "$DST_IDX" ]; then
+        log_msg "ERROR: Verification failed: dist/index.html missing (src='$SRC_IDX' dst='$DST_IDX')"
+        return 1
+    fi
+    if ! cmp -s "$SRC_IDX" "$DST_IDX"; then
+        log_msg "ERROR: Verification failed: dist/index.html content mismatch"
+        return 1
+    fi
+    return 0
+}}
+
+notify_update_failed() {{
+    FAIL_REASON="$1"
+    log_msg "ERROR: macOS update failed ($FAIL_REASON); preserving DMG at $DMG_PATH"
+    cleanup_mount
+    if [ -f "$DMG_PATH" ]; then
+        open "$DMG_PATH" >/dev/null 2>&1 || true
+    fi
+    osascript - "$FAIL_REASON" >/dev/null 2>&1 <<'EOF' || true
+on run argv
+    set reasonText to item 1 of argv
+    display dialog "自动更新安装未完成（" & reasonText & "）。" & return & return & "请先按 Command+Q 完全退出旧版「知聆课堂」，并在已为您打开的 DMG 窗口中将「知聆课堂」拖入「Applications（应用程序）」选择「替换」。" with title "知聆课堂更新提示" buttons {{"好"}} default button "好" with icon caution
+end run
+EOF
 }}
 
 register_app_bundle() {{
@@ -548,9 +617,9 @@ EOF
     return 1
 }}
 
-log_msg "macOS updater started for PID=$OLD_PID TARGET_APP=$TARGET_APP"
+log_msg "macOS updater started for PID=$OLD_PID TARGET_APP=$TARGET_APP EXPECTED_VERSION=$EXPECTED_VERSION"
 
-# 1. 等待旧主进程退出（超时先 TERM 后 KILL 兜底，避免无限阻塞或误删文件锁）
+# 1. 等待旧主进程退出，并清理残留同包路径子进程，确保文件锁与端口彻底释放
 i=0
 while [ "$i" -lt 45 ]; do
     if ! kill -0 "$OLD_PID" 2>/dev/null; then
@@ -569,16 +638,18 @@ if kill -0 "$OLD_PID" 2>/dev/null; then
     kill -KILL "$OLD_PID" >/dev/null 2>&1 || true
     sleep 0.4
 fi
+pkill -TERM -f "$TARGET_APP/Contents/MacOS/" >/dev/null 2>&1 || true
+sleep 0.5
+pkill -KILL -f "$TARGET_APP/Contents/MacOS/" >/dev/null 2>&1 || true
 sleep 0.3
 
-# 2. 静默快速只读挂载 DMG（已提前完成 SHA-256 校验，跳过耗时的磁盘映像校验与访达弹窗）
+# 2. 静默快速只读挂载 DMG 并校验新包结构
 mkdir -p "$MNT_DIR"
 ATTACH_OUT="$(hdiutil attach -noverify -noautoopen -nobrowse -readonly -mountpoint "$MNT_DIR" "$DMG_PATH" 2>&1)"
 ATTACH_RC=$?
 if [ "$ATTACH_RC" -ne 0 ]; then
     log_msg "ERROR: hdiutil attach failed (rc=$ATTACH_RC) for $DMG_PATH: $ATTACH_OUT"
-    cleanup_mount
-    launch_app || true
+    notify_update_failed "DMG 磁盘映像挂载失败"
     exit 1
 fi
 
@@ -587,14 +658,13 @@ if [ ! -d "$SRC_APP" ]; then
     SRC_APP="$(find "$MNT_DIR" -maxdepth 2 -name '*.app' -type d | head -n 1)"
 fi
 
-if [ -z "$SRC_APP" ] || [ ! -d "$SRC_APP" ]; then
-    log_msg "ERROR: No .app bundle found inside mounted DMG"
-    cleanup_mount
-    launch_app || true
+if [ -z "$SRC_APP" ] || [ ! -d "$SRC_APP" ] || [ ! -f "$SRC_APP/Contents/Info.plist" ] || ! find_bundle_index "$SRC_APP" >/dev/null 2>&1; then
+    log_msg "ERROR: Invalid .app bundle inside mounted DMG"
+    notify_update_failed "下载包应用结构不完整"
     exit 1
 fi
 
-# 3. 备份旧版并用 ditto 无损复制新版（保留代码签名与符号链接；无写权限时通过授权弹窗兜底）
+# 3. 备份旧版并用 ditto 无损复制新版（保留代码签名与符号链接；受 macOS 应用管理保护时弹窗提权）
 rm -rf "$BACKUP_APP" 2>/dev/null || true
 HAD_OLD=0
 NEED_ADMIN=0
@@ -609,67 +679,113 @@ fi
 if [ "$NEED_ADMIN" -eq 0 ]; then
     if ditto "$SRC_APP" "$TARGET_APP" >>"$LOG_PATH" 2>&1; then
         xattr -dr com.apple.quarantine "$TARGET_APP" >/dev/null 2>&1 || true
-        rm -rf "$BACKUP_APP" 2>/dev/null || true
-        rm -rf "$HOME/Library/Caches/com.zhiling.classroom.desktop" "$HOME/Library/WebKit/com.zhiling.classroom.desktop/WebsiteData/NetworkCache" 2>/dev/null || true
-        cleanup_mount
-        rm -f "$DMG_PATH" 2>/dev/null || true
-        if [ -n "$STAGED_META_PATH" ] && [ -f "$STAGED_META_PATH" ]; then
-            rm -f "$STAGED_META_PATH" 2>/dev/null || true
+        if verify_replaced_bundle; then
+            rm -rf "$BACKUP_APP" 2>/dev/null || true
+            purge_macos_caches
+            cleanup_mount
+            rm -f "$DMG_PATH" 2>/dev/null || true
+            if [ -n "$STAGED_META_PATH" ] && [ -f "$STAGED_META_PATH" ]; then
+                rm -f "$STAGED_META_PATH" 2>/dev/null || true
+            fi
+            register_app_bundle
+            log_msg "Update succeeded and verified ($EXPECTED_VERSION). Launching $TARGET_APP"
+            launch_app || true
+            exit 0
         fi
-        register_app_bundle
-        log_msg "Update succeeded. Launching $TARGET_APP"
-        launch_app || true
-        exit 0
-    else
-        log_msg "ERROR: ditto failed, rolling back"
-        rm -rf "$TARGET_APP" 2>/dev/null || true
-        if [ "$HAD_OLD" -eq 1 ] && [ -d "$BACKUP_APP" ]; then
-            mv "$BACKUP_APP" "$TARGET_APP" 2>/dev/null || true
-        fi
-        cleanup_mount
-        register_app_bundle
-        launch_app || true
-        exit 1
     fi
+    log_msg "ERROR: Direct ditto or bundle verification failed, rolling back"
+    rm -rf "$TARGET_APP" 2>/dev/null || true
+    if [ "$HAD_OLD" -eq 1 ] && [ -d "$BACKUP_APP" ]; then
+        mv "$BACKUP_APP" "$TARGET_APP" 2>/dev/null || true
+    fi
+    register_app_bundle
+    notify_update_failed "写入或校验新版本应用包失败"
+    exit 1
 else
     log_msg "INFO: Direct move of $TARGET_APP refused; requesting administrator privileges"
     ADMIN_SH="$(mktemp /tmp/zhiling-admin-update.XXXXXX.sh)"
-    cat >"$ADMIN_SH" <<ADMIN_EOF
+    cat >"$ADMIN_SH" <<'ADMIN_EOF'
 #!/bin/sh
 set -e
+SRC_APP="$1"
+TARGET_APP="$2"
+BACKUP_APP="$3"
+OWNER_USER="$4"
+OWNER_GROUP="$5"
+EXPECTED_VER="$6"
+
 rm -rf "$BACKUP_APP"
 if [ -d "$TARGET_APP" ]; then
   mv "$TARGET_APP" "$BACKUP_APP"
 fi
-if ditto "$SRC_APP" "$TARGET_APP"; then
-  xattr -dr com.apple.quarantine "$TARGET_APP" || true
-  rm -rf "$BACKUP_APP"
-else
+rollback() {{
   rm -rf "$TARGET_APP" || true
   if [ -d "$BACKUP_APP" ]; then
     mv "$BACKUP_APP" "$TARGET_APP" || true
   fi
+}}
+if ! ditto "$SRC_APP" "$TARGET_APP"; then
+  rollback
   exit 1
 fi
+xattr -dr com.apple.quarantine "$TARGET_APP" || true
+if [ -n "$EXPECTED_VER" ] && [ -x /usr/libexec/PlistBuddy ]; then
+  ACTUAL_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$TARGET_APP/Contents/Info.plist" 2>/dev/null || true)"
+  if [ "$ACTUAL_VER" != "$EXPECTED_VER" ]; then
+    rollback
+    exit 1
+  fi
+fi
+SRC_IDX=""
+DST_IDX=""
+for sub in Resources Frameworks MacOS; do
+  if [ -z "$SRC_IDX" ] && [ -f "$SRC_APP/Contents/$sub/dist/index.html" ]; then
+    SRC_IDX="$SRC_APP/Contents/$sub/dist/index.html"
+  fi
+  if [ -z "$DST_IDX" ] && [ -f "$TARGET_APP/Contents/$sub/dist/index.html" ]; then
+    DST_IDX="$TARGET_APP/Contents/$sub/dist/index.html"
+  fi
+done
+if [ -z "$SRC_IDX" ] || [ -z "$DST_IDX" ] || ! cmp -s "$SRC_IDX" "$DST_IDX"; then
+  rollback
+  exit 1
+fi
+if [ -n "$OWNER_USER" ]; then
+  if [ -n "$OWNER_GROUP" ]; then
+    chown -R "${{OWNER_USER}}:${{OWNER_GROUP}}" "$TARGET_APP" || chown -R "${{OWNER_USER}}:staff" "$TARGET_APP" || true
+  else
+    chown -R "${{OWNER_USER}}:staff" "$TARGET_APP" || true
+  fi
+fi
+rm -rf "$BACKUP_APP" || true
 ADMIN_EOF
     chmod 700 "$ADMIN_SH"
-    if osascript -e 'on run argv' -e 'do shell script (quoted form of (item 1 of argv)) with administrator privileges' -e 'end run' "$ADMIN_SH" >>"$LOG_PATH" 2>&1; then
+    if osascript \
+        -e 'on run argv' \
+        -e 'do shell script ((quoted form of (item 1 of argv)) & " " & (quoted form of (item 2 of argv)) & " " & (quoted form of (item 3 of argv)) & " " & (quoted form of (item 4 of argv)) & " " & (quoted form of (item 5 of argv)) & " " & (quoted form of (item 6 of argv)) & " " & (quoted form of (item 7 of argv))) with administrator privileges' \
+        -e 'end run' \
+        "$ADMIN_SH" "$SRC_APP" "$TARGET_APP" "$BACKUP_APP" "$CURRENT_USER" "$CURRENT_GROUP" "$EXPECTED_VERSION" >>"$LOG_PATH" 2>&1; then
         rm -f "$ADMIN_SH" 2>/dev/null || true
-        rm -rf "$HOME/Library/Caches/com.zhiling.classroom.desktop" "$HOME/Library/WebKit/com.zhiling.classroom.desktop/WebsiteData/NetworkCache" 2>/dev/null || true
-        cleanup_mount
-        rm -f "$DMG_PATH" 2>/dev/null || true
-        if [ -n "$STAGED_META_PATH" ] && [ -f "$STAGED_META_PATH" ]; then
-            rm -f "$STAGED_META_PATH" 2>/dev/null || true
+        if verify_replaced_bundle; then
+            purge_macos_caches
+            cleanup_mount
+            rm -f "$DMG_PATH" 2>/dev/null || true
+            if [ -n "$STAGED_META_PATH" ] && [ -f "$STAGED_META_PATH" ]; then
+                rm -f "$STAGED_META_PATH" 2>/dev/null || true
+            fi
+            register_app_bundle
+            log_msg "Privileged update succeeded and verified ($EXPECTED_VERSION). Launching $TARGET_APP"
+            launch_app || true
+            exit 0
         fi
         register_app_bundle
-        log_msg "Privileged update succeeded. Launching $TARGET_APP"
-        launch_app || true
-        exit 0
+        notify_update_failed "管理员替换后校验未通过"
+        exit 1
     else
         rm -f "$ADMIN_SH" 2>/dev/null || true
-        log_msg "ERROR: Privileged replacement failed or cancelled (insufficient permission?)"
-        cleanup_mount
-        launch_app || true
+        log_msg "ERROR: Privileged replacement failed or cancelled (macOS App Management permission or user cancel)"
+        register_app_bundle
+        notify_update_failed "系统拒绝替换应用程序（可能未授予应用程序管理权限或已取消授权）"
         exit 1
     fi
 fi
@@ -1133,6 +1249,7 @@ class AppUpdaterService:
                     target_app=target_app,
                     log_path=log_path,
                     staged_meta_path=self._staged_meta_path(),
+                    expected_version=version,
                 )
                 script_path.write_text(script_body, encoding="utf-8", newline="\n")
                 os.chmod(script_path, 0o755)

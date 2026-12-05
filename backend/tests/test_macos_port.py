@@ -118,8 +118,14 @@ class MacOSPortTests(unittest.TestCase):
             dist_index = root / "ZhilingClassroom.app" / "Contents" / "Resources" / "dist" / "index.html"
             dist_index.parent.mkdir(parents=True)
             dist_index.write_text("<html></html>", encoding="utf-8")
+            stale_dist = root / "stale-old-dist"
+            stale_dist.mkdir(parents=True)
+            (stale_dist / "index.html").write_text("<html>stale</html>", encoding="utf-8")
+
+            from backend.app.main import _resolve_default_dist_dir
 
             with (
+                patch.dict("os.environ", {"ZHILING_DIST_DIR": str(stale_dist)}),
                 patch.object(sys, "frozen", True, create=True),
                 patch.object(sys, "executable", str(exe)),
                 patch.object(sys, "_MEIPASS", str(root / "ZhilingClassroom.app" / "Contents" / "Frameworks"), create=True),
@@ -127,6 +133,7 @@ class MacOSPortTests(unittest.TestCase):
                 self.assertEqual(find_mac_audio_helper(repo_root=root), helper.resolve())
                 dist_dir, _, _ = desktop_shell._resolve_runtime_paths(root / "home")
                 self.assertEqual(dist_dir, dist_index.parent.resolve())
+                self.assertEqual(_resolve_default_dist_dir(), dist_index.parent.resolve())
 
     def test_wss_ssl_context_loads_ca_bundle(self):
         from backend.app.providers.asr.base import _wss_ssl_context
@@ -649,6 +656,216 @@ class MacOSPortTests(unittest.TestCase):
             text = path.read_text(encoding="utf-8")
             for token in forbidden_tokens:
                 self.assertNotIn(token, text, f"Unexpected {token!r} in {path}")
+
+    def test_macos_wkwebview_discovery_disk_cache_purge_and_nocache_patch(self):
+        import sys
+        import types
+        import backend.desktop_macos as desktop_macos
+
+        class FakeView:
+            def __init__(self, children=None):
+                self._children = list(children or [])
+
+            def subviews(self):
+                return self._children
+
+        class WebKitHost(FakeView):
+            pass
+
+        class FakeWindow:
+            def __init__(self, root):
+                self._root = root
+
+            def contentView(self):
+                return self._root
+
+        host_view = WebKitHost()
+        fake_win = FakeWindow(FakeView([FakeView([host_view])]))
+        found = desktop_macos._find_wkwebviews(fake_win)
+        self.assertEqual(found, [host_view])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            bid = "com.zhiling.classroom.desktop"
+            caches = home / "Library" / "Caches" / bid
+            http_store = home / "Library" / "HTTPStorages" / bid
+            net_legacy = home / "Library" / "WebKit" / bid / "WebsiteData" / "NetworkCache"
+            net_default = home / "Library" / "WebKit" / bid / "WebsiteData" / "Default" / "abc123" / "NetworkCache"
+            local_storage = home / "Library" / "WebKit" / bid / "WebsiteData" / "Default" / "abc123" / "LocalStorage"
+            cookies = home / "Library" / "WebKit" / bid / "WebsiteData" / "Cookies"
+
+            for d in (caches, http_store, net_legacy, net_default, local_storage, cookies):
+                d.mkdir(parents=True)
+                (d / "sample.bin").write_bytes(b"data")
+
+            removed = desktop_macos.purge_macos_disk_caches(bid, home_dir=home)
+            self.assertEqual(len(removed), 4)
+            self.assertFalse(caches.exists())
+            self.assertFalse(http_store.exists())
+            self.assertFalse(net_legacy.exists())
+            self.assertFalse(net_default.exists())
+            self.assertTrue((local_storage / "sample.bin").is_file())
+            self.assertTrue((cookies / "sample.bin").is_file())
+
+        class FakeCache:
+            def __init__(self):
+                self.mem_cap = None
+                self.disk_cap = None
+                self.cleared = False
+
+            def setMemoryCapacity_(self, cap):
+                self.mem_cap = cap
+
+            def setDiskCapacity_(self, cap):
+                self.disk_cap = cap
+
+            def removeAllCachedResponses(self):
+                self.cleared = True
+
+        shared_cache = FakeCache()
+        req_calls = []
+
+        class FakeNSURL:
+            @staticmethod
+            def URLWithString_(s):
+                return s
+
+        class FakeNSURLCache:
+            @staticmethod
+            def sharedURLCache():
+                return shared_cache
+
+        class FakeNSURLRequest:
+            @staticmethod
+            def requestWithURL_cachePolicy_timeoutInterval_(url, policy, timeout):
+                req_calls.append((url, policy, timeout))
+                return ("REQ", url, policy, timeout)
+
+        fake_foundation = types.SimpleNamespace(
+            NSURL=FakeNSURL,
+            NSURLCache=FakeNSURLCache,
+            NSURLRequest=FakeNSURLRequest,
+            NSURLRequestReloadIgnoringLocalCacheData=1,
+        )
+        fake_app_helper = types.SimpleNamespace(callAfter=lambda fn, *a: fn(*a))
+        fake_pyobjc = types.SimpleNamespace(AppHelper=fake_app_helper)
+
+        loaded_external = []
+        loaded_requests = []
+
+        class FakeBrowserView:
+            _zhiling_nocache_patched = False
+
+            def __init__(self):
+                self.url = None
+                self.webview = types.SimpleNamespace(
+                    loadRequest_=lambda req: loaded_requests.append(req)
+                )
+
+            @staticmethod
+            def quote(url):
+                return url
+
+            def load_url(self, url):
+                loaded_external.append(url)
+
+        fake_cocoa = types.SimpleNamespace(BrowserView=FakeBrowserView)
+        fake_webview_platforms = types.SimpleNamespace(cocoa=fake_cocoa)
+        fake_webview_pkg = types.SimpleNamespace(platforms=fake_webview_platforms)
+
+        with patch.dict(
+            sys.modules,
+            {
+                "Foundation": fake_foundation,
+                "PyObjCTools": fake_pyobjc,
+                "PyObjCTools.AppHelper": fake_app_helper,
+                "webview": fake_webview_pkg,
+                "webview.platforms": fake_webview_platforms,
+                "webview.platforms.cocoa": fake_cocoa,
+            },
+        ):
+            ok = desktop_macos.patch_macos_pywebview_no_cache()
+            self.assertTrue(ok)
+            self.assertEqual(shared_cache.mem_cap, 0)
+            self.assertEqual(shared_cache.disk_cap, 0)
+            self.assertTrue(shared_cache.cleared)
+            self.assertTrue(FakeBrowserView._zhiling_nocache_patched)
+
+            bv = FakeBrowserView()
+            bv.load_url("http://127.0.0.1:8000/?shell=desktop")
+            self.assertEqual(len(loaded_requests), 1)
+            self.assertEqual(loaded_requests[0][2], 1)
+            self.assertEqual(loaded_external, [])
+
+            bv.load_url("https://example.com/docs")
+            self.assertEqual(loaded_external, ["https://example.com/docs"])
+
+    def test_single_instance_guard_replaces_stale_version_holder(self):
+        import os
+        import backend.desktop_shell as desktop_shell
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data"
+            guard_old = desktop_shell.SingleInstanceGuard(
+                data_dir, enabled=True, app_version="0.1.14", dist_fingerprint="oldfp"
+            )
+            try:
+                self.assertTrue(guard_old.try_acquire())
+                guard_old.write_runtime_info(18999)
+
+                # Same version + same fingerprint keeps normal single-instance behavior
+                guard_same = desktop_shell.SingleInstanceGuard(
+                    data_dir, enabled=True, app_version="0.1.14", dist_fingerprint="oldfp"
+                )
+                self.assertFalse(guard_same._is_stale_instance(guard_same._read_runtime_info() or {}))
+
+                # Legacy .desktop-instance.json without version/dist_fingerprint is treated as stale
+                info_no_ver = {"pid": 999999, "port": 18999, "token": "legacy"}
+                guard_new = desktop_shell.SingleInstanceGuard(
+                    data_dir, enabled=True, app_version="0.1.19", dist_fingerprint="newfp"
+                )
+                self.assertTrue(guard_new._is_stale_instance(info_no_ver))
+                self.assertTrue(guard_new._is_stale_instance(guard_new._read_runtime_info() or {}))
+
+                killed_pids = []
+
+                def fake_terminate(pid):
+                    killed_pids.append(pid)
+                    guard_old.release()
+                    return guard_new.try_acquire()
+
+                try:
+                    with patch.object(guard_new, "_terminate_stale_holder", side_effect=fake_terminate):
+                        res = guard_new.acquire_or_activate(wait_timeout_s=2.0)
+                    self.assertEqual(res, "acquired")
+                    self.assertEqual(killed_pids, [os.getpid()])
+                finally:
+                    guard_new.release()
+            finally:
+                guard_old.release()
+
+    def test_desktop_runtime_endpoint_returns_no_store_and_version(self):
+        import sys
+        from fastapi.testclient import TestClient
+        from backend.app.main import create_app
+        from backend.app.version import APP_VERSION
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dist = root / "dist"
+            dist.mkdir(parents=True)
+            (dist / "index.html").write_text("<html><body>runtime-test</body></html>", encoding="utf-8")
+            app = create_app(data_dir=root / "data", dist_dir=dist, enable_os_hotkeys=False, serve_dist=True)
+            with TestClient(app, base_url="http://localhost") as client:
+                resp = client.get("/api/v1/desktop/runtime")
+                self.assertEqual(resp.status_code, 200)
+                self.assertIn("no-store", resp.headers.get("cache-control", ""))
+                self.assertEqual(resp.headers.get("pragma"), "no-cache")
+                self.assertEqual(resp.headers.get("expires"), "0")
+                data = resp.json()["data"]
+                self.assertEqual(data["appVersion"], APP_VERSION)
+                self.assertEqual(len(data["distFingerprint"]), 10)
+                self.assertEqual(data["platform"], sys.platform)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import logging
 import os
 import sys
@@ -81,11 +82,48 @@ class LocalOriginGuard:
         await self.app(scope, receive, send)
 
 
+_NO_STORE_HEADERS = {
+    "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+    "Pragma": "no-cache",
+    "Expires": "0",
+}
+
+
+class NoCacheStaticFiles(StaticFiles):
+    """StaticFiles mount that forbids HTTP/WebKit caching and 304 validators for local desktop UI bundles."""
+
+    def is_not_modified(self, response_headers: Headers, request_headers: Headers) -> bool:
+        return False
+
+    async def get_response(self, path: str, scope):
+        resp = await super().get_response(path, scope)
+        for header_name in ("etag", "last-modified"):
+            if header_name in resp.headers:
+                del resp.headers[header_name]
+        for header_name, header_val in _NO_STORE_HEADERS.items():
+            resp.headers[header_name] = header_val
+        return resp
+
+
 def _resolve_default_dist_dir() -> Path:
+    frozen = bool(getattr(sys, "frozen", False))
+    meipass = getattr(sys, "_MEIPASS", None)
+    if frozen:
+        if meipass:
+            candidate = Path(meipass) / "dist"
+            if (candidate / "index.html").is_file():
+                return candidate.resolve()
+        exe_path = Path(sys.executable).resolve()
+        for candidate in (
+            *(exe_path.parent.parent / sub / "dist" for sub in ("Resources", "Frameworks", "MacOS")),
+            exe_path.parent / "_internal" / "dist",
+        ):
+            if (candidate / "index.html").is_file():
+                return candidate.resolve()
+
     env_dist = os.getenv("ZHILING_DIST_DIR")
     if env_dist:
         return Path(env_dist).resolve()
-    meipass = getattr(sys, "_MEIPASS", None)
     if meipass:
         candidate = Path(meipass) / "dist"
         if candidate.is_dir():
@@ -196,28 +234,26 @@ def create_app(
     app.include_router(ws_router)
 
     resolved_dist = Path(dist_dir).resolve() if dist_dir is not None else _resolve_default_dist_dir()
-    if serve_dist and (resolved_dist / "index.html").is_file():
+    index_html_file = resolved_dist / "index.html"
+    if index_html_file.is_file():
+        app.state.dist_fingerprint = hashlib.sha256(index_html_file.read_bytes()).hexdigest()[:10]
+    else:
+        app.state.dist_fingerprint = ""
+    if serve_dist and index_html_file.is_file():
         assets_dir = resolved_dist / "assets"
         if assets_dir.is_dir():
-            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+            app.mount("/assets", NoCacheStaticFiles(directory=str(assets_dir)), name="assets")
 
         favicon_file = resolved_dist / "favicon.ico"
         if favicon_file.is_file():
             @app.get("/favicon.ico")
             async def serve_favicon():
-                return FileResponse(favicon_file)
+                return FileResponse(favicon_file, headers=dict(_NO_STORE_HEADERS))
 
         @app.get("/")
         async def serve_spa_root():
-            html = (resolved_dist / "index.html").read_text(encoding="utf-8")
-            return HTMLResponse(
-                html,
-                headers={
-                    "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
-                    "Pragma": "no-cache",
-                    "Expires": "0",
-                },
-            )
+            html = index_html_file.read_text(encoding="utf-8")
+            return HTMLResponse(html, headers=dict(_NO_STORE_HEADERS))
 
     @app.exception_handler(AppError)
     async def app_error(_: Request, error: AppError):

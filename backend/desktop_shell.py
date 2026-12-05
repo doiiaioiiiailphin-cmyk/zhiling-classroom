@@ -146,21 +146,31 @@ def _resolve_runtime_paths(app_home: Path) -> tuple[Path, Path, Path | None]:
     if not frozen and str(repo_root / "backend") not in sys.path:
         sys.path.insert(0, str(repo_root / "backend"))
 
+    exe_path = Path(sys.executable).resolve()
+    bundle_dist: Path | None = None
+    if frozen:
+        # 打包态优先读取当前应用包自身内嵌的前端 dist，避免继承旧进程的 ZHILING_DIST_DIR 环境变量导致加载旧界面
+        if meipass and (meipass / "dist" / "index.html").is_file():
+            bundle_dist = (meipass / "dist").resolve()
+        else:
+            contents = exe_path.parent.parent
+            for candidate in (
+                *(contents / sub / "dist" for sub in ("Resources", "Frameworks", "MacOS")),
+                exe_path.parent / "_internal" / "dist",
+            ):
+                if (candidate / "index.html").is_file():
+                    bundle_dist = candidate.resolve()
+                    break
+
     env_dist = os.environ.get("ZHILING_DIST_DIR")
-    if env_dist:
+    if bundle_dist is not None:
+        dist_dir = bundle_dist
+    elif env_dist:
         dist_dir = Path(env_dist).resolve()
     elif meipass and (meipass / "dist" / "index.html").is_file():
         dist_dir = (meipass / "dist").resolve()
     else:
-        bundle_dist: Path | None = None
-        if frozen:
-            contents = Path(sys.executable).resolve().parent.parent
-            for sub in ("Frameworks", "Resources", "MacOS"):
-                candidate = contents / sub / "dist"
-                if (candidate / "index.html").is_file():
-                    bundle_dist = candidate.resolve()
-                    break
-        dist_dir = bundle_dist if bundle_dist is not None else (repo_root / "dist").resolve()
+        dist_dir = (repo_root / "dist").resolve()
 
     env_data = os.environ.get("ZHILING_DATA_DIR")
     if env_data:
@@ -241,11 +251,20 @@ def wait_server_ready(
 
 
 class SingleInstanceGuard:
-    """Enforce a single desktop instance per data_dir and hand off focus on duplicate launch."""
+    """Enforce a single desktop instance per data_dir and hand off focus (or replace stale builds) on duplicate launch."""
 
-    def __init__(self, data_dir: Path, *, enabled: bool = True) -> None:
+    def __init__(
+        self,
+        data_dir: Path,
+        *,
+        enabled: bool = True,
+        app_version: str = "",
+        dist_fingerprint: str = "",
+    ) -> None:
         self._data_dir = Path(data_dir).resolve()
         self._enabled = enabled
+        self._app_version = (app_version or "").strip()
+        self._dist_fingerprint = (dist_fingerprint or "").strip()
         self._lock_path = self._data_dir / ".desktop-instance.lock"
         self._info_path = self._data_dir / ".desktop-instance.json"
         self.token = secrets.token_urlsafe(32)
@@ -315,18 +334,95 @@ class SingleInstanceGuard:
             "pid": os.getpid(),
             "port": port,
             "token": self.token,
+            "version": self._app_version,
+            "dist_fingerprint": self._dist_fingerprint,
+            "executable": str(Path(sys.executable).resolve()),
             "started_at": time.time(),
         }
         tmp_path = self._data_dir / f".desktop-instance.{os.getpid()}.tmp"
         tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp_path, self._info_path)
 
-    def _request_existing_activation(self) -> str:
-        """Ask the lock holder to focus its window. Returns activated|shutting_down|unreachable."""
+    def _read_runtime_info(self) -> dict | None:
         try:
             raw = self._info_path.read_text(encoding="utf-8")
             info = json.loads(raw)
+            return info if isinstance(info, dict) else None
         except Exception:
+            return None
+
+    def _is_stale_instance(self, info: dict) -> bool:
+        if not self._app_version and not self._dist_fingerprint:
+            return False
+        old_ver = str(info.get("version") or "").strip()
+        old_fp = str(info.get("dist_fingerprint") or "").strip()
+        if self._app_version and old_ver != self._app_version:
+            return True
+        if self._dist_fingerprint and old_fp != self._dist_fingerprint:
+            return True
+        return False
+
+    def _terminate_stale_holder(self, pid: object) -> bool:
+        if not isinstance(pid, int) or pid <= 1 or pid == os.getpid():
+            return False
+        if sys.platform != "win32":
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                return self.try_acquire()
+            except OSError:
+                return False
+            deadline = time.monotonic() + 2.5
+            while time.monotonic() < deadline:
+                if self.try_acquire():
+                    return True
+                time.sleep(0.15)
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                return self.try_acquire()
+            except OSError:
+                return False
+            kill_deadline = time.monotonic() + 1.0
+            while time.monotonic() < kill_deadline:
+                if self.try_acquire():
+                    return True
+                time.sleep(0.1)
+            return False
+
+        # Windows: 仅终止锁文件中记录的精确 stale PID，绝不按进程名误杀
+        try:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+            kernel32.TerminateProcess.restype = wintypes.BOOL
+            kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            kernel32.WaitForSingleObject.restype = wintypes.DWORD
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+
+            handle = kernel32.OpenProcess(0x0001 | 0x00100000, False, pid)
+            if not handle:
+                return False
+            try:
+                kernel32.TerminateProcess(handle, 0)
+                kernel32.WaitForSingleObject(handle, 3000)
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            if self.try_acquire():
+                return True
+            time.sleep(0.1)
+        return False
+
+    def _request_existing_activation(self) -> str:
+        """Ask the lock holder to focus its window. Returns activated|shutting_down|unreachable."""
+        info = self._read_runtime_info()
+        if not info:
             return "unreachable"
         port = info.get("port")
         token = str(info.get("token") or "")
@@ -355,13 +451,25 @@ class SingleInstanceGuard:
         return "unreachable"
 
     def acquire_or_activate(self, wait_timeout_s: float = 8.0) -> str:
-        """Acquire primary lock, or activate existing instance / wait out updater exit."""
+        """Acquire primary lock, replace stale older builds, or activate matching running instance."""
         if self.try_acquire():
             return "acquired"
         deadline = time.monotonic() + max(1.0, wait_timeout_s)
         saw_shutting_down = False
+        stale_handled = False
         probe_deadline = time.monotonic() + min(2.5, max(0.5, wait_timeout_s * 0.35))
         while time.monotonic() < deadline:
+            info = self._read_runtime_info()
+            if not stale_handled and info and self._is_stale_instance(info):
+                stale_handled = True
+                print(
+                    f"ZHILING_SINGLE_INSTANCE: replacing stale instance pid={info.get('pid')} "
+                    f"ver={info.get('version')!r}->{self._app_version!r} "
+                    f"fp={info.get('dist_fingerprint')!r}->{self._dist_fingerprint!r}",
+                    flush=True,
+                )
+                if self._terminate_stale_holder(info.get("pid")) or self.try_acquire():
+                    return "acquired"
             status = self._request_existing_activation()
             if status == "activated":
                 return "activated"
@@ -927,11 +1035,27 @@ def main() -> None:
     if is_self_test:
         data_dir = (app_home / "self_test_data").resolve()
 
-    instance_guard = SingleInstanceGuard(data_dir, enabled=not is_self_test)
+    try:
+        from app.version import APP_VERSION
+    except Exception:
+        APP_VERSION = "0.1.20"
+    index_html_path = dist_dir / "index.html"
+    if index_html_path.is_file():
+        dist_fingerprint = hashlib.sha256(index_html_path.read_bytes()).hexdigest()[:10]
+    else:
+        dist_fingerprint = "dev"
+
+    instance_guard = SingleInstanceGuard(
+        data_dir,
+        enabled=not is_self_test,
+        app_version=APP_VERSION,
+        dist_fingerprint=dist_fingerprint,
+    )
     lock_result = instance_guard.acquire_or_activate(wait_timeout_s=8.0)
     if lock_result != "acquired":
         print(f"ZHILING_SINGLE_INSTANCE: exiting duplicate launch ({lock_result})", flush=True)
         return
+    instance_guard.write_runtime_info(0)
 
     port, bound_sock = bind_free_port(8000 if not is_self_test else 18765)
     allowed_origins = (
@@ -997,16 +1121,11 @@ def main() -> None:
         sys.exit(msg)
 
     instance_guard.write_runtime_info(port)
-
-    try:
-        from app.version import APP_VERSION
-    except Exception:
-        APP_VERSION = "0.1.19"
-    index_html_path = dist_dir / "index.html"
-    if index_html_path.is_file():
-        dist_fingerprint = hashlib.sha256(index_html_path.read_bytes()).hexdigest()[:10]
-    else:
-        dist_fingerprint = "dev"
+    print(
+        f"ZHILING_STARTUP: version={APP_VERSION} frozen={bool(getattr(sys, 'frozen', False))} "
+        f"exe={Path(sys.executable).resolve()} dist={dist_dir} fp={dist_fingerprint} port={port}",
+        flush=True,
+    )
 
     platform_tag = "macos" if sys.platform == "darwin" else "windows"
     base_url = f"http://127.0.0.1:{port}" if index_html_path.is_file() else "http://localhost:5173"
@@ -2050,7 +2169,9 @@ def main() -> None:
         webview_storage = app_home / ("wkwebview" if sys.platform == "darwin" else "webview2")
     webview_storage.mkdir(parents=True, exist_ok=True)
     if sys.platform == "darwin":
-        import shutil
+        from desktop_macos import patch_macos_pywebview_no_cache, purge_macos_disk_caches
+
+        patch_macos_pywebview_no_cache()
 
         marker_path = app_home / ".last_ui_build"
         cur_marker = f"{APP_VERSION}:{dist_fingerprint}"
@@ -2059,11 +2180,11 @@ def main() -> None:
         except Exception:
             prev_marker = ""
         if prev_marker != cur_marker:
-            for cache_dir in (
-                Path.home() / "Library" / "Caches" / "com.zhiling.classroom.desktop",
-                Path.home() / "Library" / "WebKit" / "com.zhiling.classroom.desktop" / "WebsiteData" / "NetworkCache",
-            ):
-                shutil.rmtree(cache_dir, ignore_errors=True)
+            removed_caches = purge_macos_disk_caches()
+            print(
+                f"ZHILING_MACOS_CACHE_PURGE: marker={prev_marker!r}->{cur_marker!r} removed={removed_caches}",
+                flush=True,
+            )
             try:
                 marker_path.write_text(cur_marker, encoding="utf-8")
             except Exception:
