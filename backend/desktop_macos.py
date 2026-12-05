@@ -809,7 +809,7 @@ def toggle_macos_fullscreen(win_obj, windows_state: dict[str, object]) -> bool:
 
 
 def toggle_macos_zoom(win_obj, windows_state: dict[str, object]) -> bool:
-    """双击顶栏时在当前屏幕 NSScreen.visibleFrame() 与原尺寸间用 NSAnimationContext 丝滑缩放。"""
+    """双击顶栏 / Option+绿点时直接调用 macOS 原生 ns_win.zoom_(None) 缩放动画。"""
     ns_win = _get_ns_window(win_obj)
     if ns_win is None:
         return False
@@ -822,46 +822,14 @@ def toggle_macos_zoom(win_obj, windows_state: dict[str, object]) -> bool:
             windows_state["maximized"] = False
             return False
 
-        if windows_state.get("maximized"):
-            prev = windows_state.get("normal_rect")
-            windows_state["maximized"] = False
-            if isinstance(prev, tuple) and len(prev) == 4:
-                x, y, w, h = prev
-                target_frame = AppKit.NSMakeRect(float(x), float(y), float(w), float(h))
-            else:
-                ns_win.zoom_(None)
-                return False
-        else:
-            cur = ns_win.frame()
-            windows_state["normal_rect"] = (
-                float(cur.origin.x),
-                float(cur.origin.y),
-                float(cur.size.width),
-                float(cur.size.height),
-            )
-            screen = ns_win.screen() or AppKit.NSScreen.mainScreen()
-            windows_state["maximized"] = True
-            if screen is not None:
-                target_frame = screen.visibleFrame()
-            else:
-                ns_win.zoom_(None)
-                return True
-
-        try:
-            AppKit.NSAnimationContext.beginGrouping()
-            ctx = AppKit.NSAnimationContext.currentContext()
-            ctx.setDuration_(0.22)
-            ctx.setAllowsImplicitAnimation_(True)
-            ns_win.animator().setFrame_display_(target_frame, True)
-            AppKit.NSAnimationContext.endGrouping()
-        except Exception:
-            ns_win.setFrame_display_animate_(target_frame, True, True)
-        return bool(windows_state["maximized"])
+        ns_win.zoom_(None)
+        windows_state["maximized"] = False
+        return False
 
     try:
         return bool(_run_on_main_thread(_toggle, wait=True))
     except Exception:
-        return bool(windows_state.get("maximized"))
+        return False
 
 
 def start_macos_drag(win_obj, windows_state: dict[str, object], *, is_main: bool) -> bool:
@@ -876,17 +844,8 @@ def start_macos_drag(win_obj, windows_state: dict[str, object], *, is_main: bool
     def _try_native_or_snapshot():
         import AppKit  # type: ignore
 
-        if is_main and windows_state.get("maximized"):
-            prev = windows_state.get("normal_rect")
-            windows_state["maximized"] = False
-            if isinstance(prev, tuple) and len(prev) == 4:
-                _, _, nw, nh = prev
-                loc = AppKit.NSEvent.mouseLocation()
-                nx = float(loc.x) - float(nw) * 0.5
-                ny = float(loc.y) - float(nh) + 24.0
-                ns_win.setFrame_display_animate_(
-                    AppKit.NSMakeRect(nx, ny, float(nw), float(nh)), True, False
-                )
+        if is_main and bool(ns_win.styleMask() & AppKit.NSWindowStyleMaskFullScreen):
+            return ("native", 0.0, 0.0, 0.0, 0.0)
 
         event = AppKit.NSApp.currentEvent()
         if event is not None and event.type() in (

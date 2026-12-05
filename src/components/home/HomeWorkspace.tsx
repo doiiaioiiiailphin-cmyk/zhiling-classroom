@@ -37,7 +37,6 @@ import { api } from '../../services/api';
 import { useAppStore } from '../../store/useAppStore';
 import type { ClassSessionCard, FolderItem, SearchHitItem } from '../../types/domain';
 import {
-  getDesktopBridge,
   isAndroidPlatform,
   isMacPlatform,
   useViewportLayout,
@@ -74,8 +73,6 @@ export const HomeWorkspace: React.FC = () => {
   const openNotesExportModal = useAppStore((s) => s.openNotesExportModal);
   const setImportAudioModalOpen = useAppStore((s) => s.setImportAudioModalOpen);
   const toggleMiniOverlayWindow = useAppStore((s) => s.toggleMiniOverlayWindow);
-  const windowMaximized = useAppStore((s) => s.windowMaximized);
-  const setWindowMaximized = useAppStore((s) => s.setWindowMaximized);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [searchHits, setSearchHits] = useState<SearchHitItem[]>([]);
@@ -462,18 +459,6 @@ export const HomeWorkspace: React.FC = () => {
     ]
   );
 
-  const handleHeaderDoubleClick = (e: React.MouseEvent<HTMLElement>) => {
-    if (e.target !== e.currentTarget) return;
-    const bridge = getDesktopBridge();
-    if (bridge?.toggle_maximize_window) {
-      void bridge.toggle_maximize_window().then((nextMax) => {
-        setWindowMaximized(Boolean(nextMax));
-      });
-      return;
-    }
-    setWindowMaximized(!windowMaximized);
-  };
-
   return (
     <div
       className="h-full flex flex-col bg-[#F5F6F7] text-[#1F2329] select-none overflow-hidden"
@@ -489,7 +474,6 @@ export const HomeWorkspace: React.FC = () => {
               : 'h-14 md:h-16 bg-white px-4 md:pl-8 md:pr-4'
         }`}
         onContextMenu={(e) => e.stopPropagation()}
-        onDoubleClick={handleHeaderDoubleClick}
       >
         <div className="flex items-center gap-2 md:gap-3 min-w-0">
           {isMac && <WindowControls />}

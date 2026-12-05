@@ -17,7 +17,6 @@ import {
 import { useSpringDriver } from '../../hooks/useSpringDriver';
 import { useAppStore } from '../../store/useAppStore';
 import {
-  getDesktopBridge,
   isAndroidPlatform,
   isMacPlatform,
   useViewportLayout,
@@ -84,7 +83,6 @@ export const ClassroomView: React.FC = () => {
   const onlyBookmarksFilter = useAppStore((s) => s.onlyBookmarksFilter);
   const transcriptBatchDeleteMode = useAppStore((s) => s.transcriptBatchDeleteMode);
   const audioBarVisible = useAppStore((s) => s.audioPlayback.visible);
-  const windowMaximized = useAppStore((s) => s.windowMaximized);
 
   const leaveClassroom = useAppStore((s) => s.leaveClassroom);
   const renameSession = useAppStore((s) => s.renameSession);
@@ -98,7 +96,6 @@ export const ClassroomView: React.FC = () => {
   const toggleMiniOverlayWindow = useAppStore((s) => s.toggleMiniOverlayWindow);
   const toggleAudioPlaybackBar = useAppStore((s) => s.toggleAudioPlaybackBar);
   const setOnlyBookmarksFilter = useAppStore((s) => s.setOnlyBookmarksFilter);
-  const setWindowMaximized = useAppStore((s) => s.setWindowMaximized);
   const showNotice = useAppStore((s) => s.showNotice);
 
   const [leftRatio, setLeftRatio] = useState(46);
@@ -559,18 +556,6 @@ export const ClassroomView: React.FC = () => {
 
   const isMac = isMacPlatform();
 
-  const handleHeaderDoubleClick = (e: React.MouseEvent<HTMLElement>) => {
-    if (e.target !== e.currentTarget) return;
-    const bridge = getDesktopBridge();
-    if (bridge?.toggle_maximize_window) {
-      void bridge.toggle_maximize_window().then((nextMax) => {
-        setWindowMaximized(Boolean(nextMax));
-      });
-      return;
-    }
-    setWindowMaximized(!windowMaximized);
-  };
-
   const commitTitle = async () => {
     setEditingTitle(false);
     const trimmed = titleDraft.trim();
@@ -604,7 +589,6 @@ export const ClassroomView: React.FC = () => {
 
       {/* 顶部课堂控制栏：桌面端保持原样；手机竖屏与横屏自动精简高度，给内容与课程名留足空间 */}
       <header
-        onDoubleClick={handleHeaderDoubleClick}
         className={`border-b border-[#DEE0E3] flex items-center justify-between gap-1.5 md:gap-3 shrink-0 pywebview-drag-region ${
           isShortLandscape
             ? 'h-12 bg-white px-3'

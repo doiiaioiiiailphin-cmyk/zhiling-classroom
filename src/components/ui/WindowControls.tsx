@@ -7,7 +7,6 @@ import { Tooltip } from './Tooltip';
 export const WindowControls: React.FC = React.memo(() => {
   const windowMaximized = useAppStore((s) => s.windowMaximized);
   const setWindowMaximized = useAppStore((s) => s.setWindowMaximized);
-  const setWindowMotion = useAppStore((s) => s.setWindowMotion);
   const activeSession = useAppStore((s) => s.activeSession);
   const leaveClassroom = useAppStore((s) => s.leaveClassroom);
   const showNotice = useAppStore((s) => s.showNotice);
@@ -43,21 +42,9 @@ export const WindowControls: React.FC = React.memo(() => {
     const api = getDesktopBridge();
     if (api?.minimize_window) {
       busyRef.current = true;
-      if (isMac) {
-        // macOS 直接触发原生 Dock 神奇/缩放最小化动效，不做假 CSS 缩小遮挡
-        void api.minimize_window().finally(() => {
-          busyRef.current = false;
-        });
-        return;
-      }
-      // Windows 播放唯一一段 200ms GPU 缩小渐隐，完全透明后静默入任务栏（后端已抑制二次 DWM 跳变）
-      setWindowMotion('minimizing');
-      window.setTimeout(() => {
-        setWindowMotion('minimized-hidden');
-        void api.minimize_window?.().finally(() => {
-          busyRef.current = false;
-        });
-      }, 205);
+      void api.minimize_window().finally(() => {
+        busyRef.current = false;
+      });
       return;
     }
     showNotice(
@@ -66,13 +53,27 @@ export const WindowControls: React.FC = React.memo(() => {
     );
   };
 
-  const handleToggleMaximize = async () => {
+  const handleToggleMaximize = async (e?: React.MouseEvent) => {
     if (busyRef.current) return;
     const api = getDesktopBridge();
-    if (api?.prepare_maximize_transition || api?.toggle_maximize_window) {
-      window.dispatchEvent(
-        new CustomEvent('zhiling:trigger-maximize', { detail: { mode: 'fullscreen' } })
-      );
+    if (isMac && e?.altKey && api?.zoom_window) {
+      busyRef.current = true;
+      try {
+        const plan = await api.zoom_window();
+        setWindowMaximized(Boolean(plan?.maximized));
+      } finally {
+        busyRef.current = false;
+      }
+      return;
+    }
+    if (api?.toggle_maximize_window) {
+      busyRef.current = true;
+      try {
+        const nextMax = await api.toggle_maximize_window();
+        setWindowMaximized(Boolean(nextMax));
+      } finally {
+        busyRef.current = false;
+      }
       return;
     }
     setWindowMaximized(!windowMaximized);
@@ -86,15 +87,9 @@ export const WindowControls: React.FC = React.memo(() => {
     }
     const api = getDesktopBridge();
     if (api?.close_window) {
-      if (isMac) {
-        // macOS 走原生 WindowServer 窗口关闭渐隐动效
-        void api.close_window();
-        return;
-      }
-      setWindowMotion('closing');
-      window.setTimeout(() => {
-        void api.close_window?.();
-      }, 185);
+      void api.close_window().finally(() => {
+        busyRef.current = false;
+      });
       return;
     }
     busyRef.current = false;
@@ -174,7 +169,7 @@ export const WindowControls: React.FC = React.memo(() => {
           <button
             type="button"
             aria-label={windowMaximized ? '退出全屏' : '进入全屏'}
-            onClick={() => void handleToggleMaximize()}
+            onClick={(e) => void handleToggleMaximize(e)}
             className={`w-3.5 h-3.5 rounded-full flex items-center justify-center transition-all duration-150 cursor-pointer active:scale-90 border ${
               activeColors
                 ? 'bg-[#28C840] border-[#1AAB29] shadow-[inset_0_0_0_0.5px_rgba(0,0,0,0.08)]'
@@ -227,11 +222,11 @@ export const WindowControls: React.FC = React.memo(() => {
         </button>
       </Tooltip>
 
-      <Tooltip content={windowMaximized ? '向下还原窗口圆角' : '最大化窗口'} placement="bottom">
+      <Tooltip content={windowMaximized ? '向下还原' : '最大化窗口'} placement="bottom">
         <button
           type="button"
           aria-label={windowMaximized ? '向下还原' : '最大化'}
-          onClick={() => void handleToggleMaximize()}
+          onClick={(e) => void handleToggleMaximize(e)}
           className="w-9 h-9 rounded-lg text-[#4E5969] hover:text-[#1F2329] hover:bg-[#F2F3F5] active:bg-[#E5E6EB] active:scale-90 flex items-center justify-center transition-all duration-150 cursor-pointer"
         >
           <span className="relative w-[15px] h-[15px] inline-flex items-center justify-center">

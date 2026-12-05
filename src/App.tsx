@@ -24,6 +24,7 @@ import {
   isAndroidPlatform,
   isDesktopShell,
   isInteractiveDragBlocker,
+  isMacPlatform,
   useViewportLayout,
 } from './utils/desktopBridge';
 
@@ -78,22 +79,16 @@ export const App: React.FC = () => {
   const activeView = useAppStore((s) => s.activeView);
   const isLoadingHome = useAppStore((s) => s.isLoadingHome);
   const windowMaximized = useAppStore((s) => s.windowMaximized);
-  const windowMotion = useAppStore((s) => s.windowMotion);
   const previewFloatingOverlayOpen = useAppStore((s) => s.previewFloatingOverlayOpen);
   const setPreviewFloatingOverlayOpen = useAppStore((s) => s.setPreviewFloatingOverlayOpen);
   const setWindowMaximized = useAppStore((s) => s.setWindowMaximized);
-  const setWindowMotion = useAppStore((s) => s.setWindowMotion);
   const initialize = useAppStore((s) => s.initialize);
   const checkForAppUpdates = useAppStore((s) => s.checkForAppUpdates);
 
   const [inDesktopShell, setInDesktopShell] = useState<boolean>(() => isDesktopShell());
-  const [isFlipping, setIsFlipping] = useState(false);
   const [previewOverlaySnap, setPreviewOverlaySnap] = useState<OverlaySyncSnapshot>(() =>
     buildOverlaySnapshot()
   );
-  const shellRef = useRef<HTMLDivElement | null>(null);
-  const flipBusyRef = useRef(false);
-  const flipTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     if (IS_MINI_OVERLAY_MODE) return;
@@ -105,19 +100,7 @@ export const App: React.FC = () => {
     return () => window.clearTimeout(updateTimer);
   }, [initialize, checkForAppUpdates]);
 
-  // 窗口首次打开轻盈浮入动画
-  useEffect(() => {
-    if (IS_MINI_OVERLAY_MODE) return;
-    const raf1 = window.requestAnimationFrame(() => {
-      const raf2 = window.requestAnimationFrame(() => {
-        setWindowMotion('idle');
-      });
-      return () => window.cancelAnimationFrame(raf2);
-    });
-    return () => window.cancelAnimationFrame(raf1);
-  }, [setWindowMotion]);
-
-  // 桌面端原生宿主就绪、最大化状态同步与任务栏还原弹簧动效
+  // 桌面端原生宿主就绪与系统最大化/全屏状态同步
   useEffect(() => {
     if (IS_MINI_OVERLAY_MODE) return;
 
@@ -142,35 +125,14 @@ export const App: React.FC = () => {
       setWindowMaximized(Boolean(detail));
     };
 
-    const restoreSmoothlyIfHidden = () => {
-      const cur = useAppStore.getState().windowMotion;
-      if (cur === 'minimized-hidden' || cur === 'minimizing') {
-        window.requestAnimationFrame(() => {
-          setWindowMotion('idle');
-        });
-      }
-    };
-
-    const onVisibilityChange = () => {
-      if (document.visibilityState === 'visible') {
-        restoreSmoothlyIfHidden();
-      }
-    };
-
     void syncFromBridge();
     window.addEventListener('pywebviewready', syncFromBridge);
     window.addEventListener('zhiling:window-maximized', onMaximizedEvent);
-    window.addEventListener('zhiling:window-restored-from-min', restoreSmoothlyIfHidden);
-    window.addEventListener('focus', restoreSmoothlyIfHidden);
-    document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
       window.removeEventListener('pywebviewready', syncFromBridge);
       window.removeEventListener('zhiling:window-maximized', onMaximizedEvent);
-      window.removeEventListener('zhiling:window-restored-from-min', restoreSmoothlyIfHidden);
-      window.removeEventListener('focus', restoreSmoothlyIfHidden);
-      document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, [setWindowMaximized, setWindowMotion]);
+  }, [setWindowMaximized]);
 
   // 主窗口与置顶迷你字幕窗实时状态同步总线 + 跨平台全局快捷键 & 外力暂停恢复指令响应
   useEffect(() => {
@@ -357,178 +319,6 @@ export const App: React.FC = () => {
     }
   }, []);
 
-  const runSmoothMaximizeOrZoom = useCallback(
-    async (mode: 'fullscreen' | 'zoom') => {
-      if (flipBusyRef.current) return;
-      const bridge = getDesktopBridge();
-      if (!bridge) {
-        setWindowMaximized(!useAppStore.getState().windowMaximized);
-        return;
-      }
-
-      const caller =
-        mode === 'zoom' && bridge.zoom_window
-          ? bridge.zoom_window
-          : bridge.prepare_maximize_transition;
-
-      if (!caller) {
-        if (bridge.toggle_maximize_window) {
-          const nextMax = await bridge.toggle_maximize_window();
-          setWindowMaximized(Boolean(nextMax));
-        }
-        return;
-      }
-
-      flipBusyRef.current = true;
-      if (flipTimerRef.current !== null) {
-        window.clearTimeout(flipTimerRef.current);
-        flipTimerRef.current = null;
-      }
-
-      try {
-        const plan = await caller();
-        if (!plan || plan.nativeHandled) {
-          setWindowMaximized(Boolean(plan?.maximized));
-          flipBusyRef.current = false;
-          return;
-        }
-
-        const dxPct = plan.dxPct ?? 0;
-        const dyPct = plan.dyPct ?? 0;
-        const sx = plan.scaleX ?? 0.88;
-        const sy = plan.scaleY ?? 0.88;
-        const el = shellRef.current;
-
-        const clearInlineFlip = (node: HTMLDivElement | null) => {
-          if (!node) return;
-          node.style.transition = 'none';
-          node.style.transformOrigin = '';
-          node.style.transform = '';
-          node.style.borderRadius = '';
-          node.style.willChange = '';
-          void node.offsetWidth;
-          node.style.transition = '';
-        };
-
-        if (!el) {
-          if (plan.maximized) {
-            await bridge.commit_maximize_rect?.();
-            setWindowMaximized(true);
-          } else {
-            await bridge.commit_restore_rect?.();
-            setWindowMaximized(false);
-          }
-          flipBusyRef.current = false;
-          return;
-        }
-
-        setIsFlipping(true);
-
-        if (plan.maximized) {
-          // 1. 先挂同步 resize 钩子再扩容透明宿主：Chromium 在新尺寸绘制首帧前触发 resize，
-          //    同帧直接把反向 FLIP 矩阵写进 DOM，像素级锁死旧浮动位置（零闪烁、零左上角飞跃！）
-          let started = false;
-          let fallbackTimer: number | null = null;
-          const startExpand = () => {
-            if (started) return;
-            started = true;
-            window.removeEventListener('resize', startExpand);
-            if (fallbackTimer !== null) {
-              window.clearTimeout(fallbackTimer);
-              fallbackTimer = null;
-            }
-            el.style.transition = 'none';
-            el.style.transformOrigin = '0 0';
-            el.style.transform = `translate3d(${dxPct}%, ${dyPct}%, 0) scale(${sx}, ${sy})`;
-            el.style.borderRadius = '16px';
-            el.style.willChange = 'transform, border-radius';
-            void el.offsetWidth;
-            setWindowMaximized(true);
-
-            window.requestAnimationFrame(() => {
-              el.style.transition =
-                'transform 250ms cubic-bezier(0.22, 1, 0.36, 1), border-radius 250ms cubic-bezier(0.22, 1, 0.36, 1)';
-              el.style.transform = 'translate3d(0, 0, 0) scale(1, 1)';
-              el.style.borderRadius = '0px';
-              flipTimerRef.current = window.setTimeout(() => {
-                clearInlineFlip(el);
-                setIsFlipping(false);
-                flipBusyRef.current = false;
-              }, 265);
-            });
-          };
-
-          window.addEventListener('resize', startExpand, { once: true });
-          fallbackTimer = window.setTimeout(startExpand, 80);
-          void bridge.commit_maximize_rect?.();
-        } else {
-          // 还原：透明全屏画布内 GPU 丝滑缩回原浮动圆角坐标，随后挂同步 resize 钩子再原子收回 HWND（零末帧回弹闪烁！）
-          el.style.transition = 'none';
-          el.style.transformOrigin = '0 0';
-          el.style.transform = 'translate3d(0, 0, 0) scale(1, 1)';
-          el.style.borderRadius = '0px';
-          el.style.willChange = 'transform, border-radius';
-          void el.offsetWidth;
-
-          window.requestAnimationFrame(() => {
-            el.style.transition =
-              'transform 220ms cubic-bezier(0.22, 1, 0.36, 1), border-radius 220ms cubic-bezier(0.22, 1, 0.36, 1)';
-            el.style.transform = `translate3d(${dxPct}%, ${dyPct}%, 0) scale(${sx}, ${sy})`;
-            el.style.borderRadius = '16px';
-
-            flipTimerRef.current = window.setTimeout(() => {
-              let finalized = false;
-              let fallbackTimer: number | null = null;
-              const finalizeRestore = () => {
-                if (finalized) return;
-                finalized = true;
-                window.removeEventListener('resize', finalizeRestore);
-                if (fallbackTimer !== null) {
-                  window.clearTimeout(fallbackTimer);
-                  fallbackTimer = null;
-                }
-                clearInlineFlip(el);
-                setWindowMaximized(false);
-                setIsFlipping(false);
-                flipBusyRef.current = false;
-              };
-              window.addEventListener('resize', finalizeRestore, { once: true });
-              fallbackTimer = window.setTimeout(finalizeRestore, 80);
-              void bridge.commit_restore_rect?.();
-            }, 225);
-          });
-        }
-      } catch {
-        if (shellRef.current) {
-          shellRef.current.style.transition = '';
-          shellRef.current.style.transform = '';
-          shellRef.current.style.borderRadius = '';
-          shellRef.current.style.transformOrigin = '';
-          shellRef.current.style.willChange = '';
-        }
-        setIsFlipping(false);
-        flipBusyRef.current = false;
-      }
-    },
-    [setWindowMaximized]
-  );
-
-  useEffect(() => {
-    if (IS_MINI_OVERLAY_MODE) return;
-    const onTriggerMax = (evt: Event) => {
-      const detail = (evt as CustomEvent<{ mode?: 'fullscreen' | 'zoom' } | boolean>).detail;
-      const mode = typeof detail === 'object' && detail?.mode === 'zoom' ? 'zoom' : 'fullscreen';
-      void runSmoothMaximizeOrZoom(mode);
-    };
-    window.addEventListener('zhiling:trigger-maximize', onTriggerMax);
-    return () => {
-      window.removeEventListener('zhiling:trigger-maximize', onTriggerMax);
-      if (flipTimerRef.current !== null) {
-        window.clearTimeout(flipTimerRef.current);
-      }
-    };
-  }, [runSmoothMaximizeOrZoom]);
-
   const handleShellDoubleClick = useCallback(
     (e: React.MouseEvent<HTMLDivElement>) => {
       const target = e.target;
@@ -537,15 +327,27 @@ export const App: React.FC = () => {
       if (isInteractiveDragBlocker(target)) return;
 
       const bridge = getDesktopBridge();
-      if (bridge?.zoom_window || bridge?.prepare_maximize_transition || bridge?.toggle_maximize_window) {
+      if (bridge?.zoom_window) {
         e.preventDefault();
-        void runSmoothMaximizeOrZoom('zoom');
+        void bridge.zoom_window().then((plan) => {
+          if (plan) {
+            setWindowMaximized(Boolean(plan.maximized));
+          }
+        });
+        return;
+      }
+      if (bridge?.toggle_maximize_window) {
+        e.preventDefault();
+        void bridge.toggle_maximize_window().then((nextMax) => {
+          setWindowMaximized(Boolean(nextMax));
+        });
       }
     },
-    [runSmoothMaximizeOrZoom]
+    [setWindowMaximized]
   );
 
   const isAndroid = isAndroidPlatform();
+  const isMac = isMacPlatform();
   const { isCompactPhoneLayout } = useViewportLayout();
   const prevActiveViewRef = useRef(activeView);
   const viewTransitionClass =
@@ -629,17 +431,6 @@ export const App: React.FC = () => {
     return <MiniOverlayView />;
   }
 
-  const motionTransformClass =
-    windowMotion === 'minimized-hidden'
-      ? 'opacity-0 scale-[0.92] translate-y-5 pointer-events-none transition-none will-change-transform'
-      : windowMotion === 'minimizing'
-        ? 'opacity-0 scale-[0.92] translate-y-5 pointer-events-none transition-[transform,opacity] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] will-change-transform'
-        : windowMotion === 'closing'
-          ? 'opacity-0 scale-[0.94] translate-y-1.5 pointer-events-none transition-[transform,opacity] duration-180 ease-[cubic-bezier(0.32,0,0.67,0)] will-change-transform'
-          : windowMotion === 'entering'
-            ? 'opacity-0 scale-[0.97] translate-y-2 transition-none'
-            : 'opacity-100 scale-100 translate-y-0 transition-[transform,opacity] duration-220 ease-[cubic-bezier(0.16,1,0.3,1)]';
-
   return (
     <div
       onMouseDown={handleShellMouseDown}
@@ -667,11 +458,8 @@ export const App: React.FC = () => {
       )}
 
       <div
-        ref={shellRef}
-        className={`h-full w-full overflow-hidden flex flex-col bg-[#F5F6F7] origin-center ${
-          isFlipping ? '' : motionTransformClass
-        } ${
-          isAndroid || windowMaximized
+        className={`h-full w-full overflow-hidden flex flex-col bg-[#F5F6F7] ${
+          isAndroid || windowMaximized || (inDesktopShell && !isMac)
             ? 'rounded-none border-0'
             : inDesktopShell
               ? 'rounded-[16px] border border-[#CFD4DC]'

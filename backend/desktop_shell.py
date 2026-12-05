@@ -1,14 +1,15 @@
 """
-知聆课堂 Windows 无边框自定义圆角桌面应用宿主入口（Edge WebView2 / pywebview）
+知聆课堂 Windows / macOS 无边框桌面应用宿主入口（Edge WebView2 / WKWebView / pywebview）
 核心适配特性：
-  1. 真透明四角与桌面歌词画布：预先注入 WEBVIEW2_DEFAULT_BACKGROUND_COLOR=0，结合 Win32 WndProc 子类化拦截
-     WinForms 默认 #F0F0F0 实心灰底绘制（改填 Alpha=0 零像素）+ DwmExtendFrameIntoClientArea(-1) +
-     DwmEnableBlurBehindWindow(空区域) + DwmSetWindowAttribute(去系统圆角/去1px外框/去暗色云母底)，
-     让主窗口 16px 抗锯齿圆角外侧四角与置顶实时字幕窗背景 100% 透明穿透桌面；
-  2. 原生 500Hz 丝滑顶栏拖拽与八向边缘缩放：基于 Win32 GetCursorPos + GetAsyncKeyState + SetWindowPos 物理像素直驱，
-     支持最大化状态下按住顶栏向下拖出自动还原圆角窗口、拖至屏幕顶端松手自动贴边最大化、双击顶栏切换最大化；
-  3. 窗口最大化/窗口化平滑尺寸插值动效，配合前端最小化下沉渐隐、任务栏唤醒回弹与关闭缩放消散动画；
-  4. 自动放行本地回环麦克风与剪贴板权限，开启 ALLOW_DOWNLOADS 原生「另存为」导出对话框。
+  1. 原生系统窗口质感与动效：
+     - Windows 通过 WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX 配合
+       WM_NCCALCSIZE / WM_GETMINMAXINFO / WM_NCACTIVATE 与 DWM 原生圆角阴影，
+       100% 走 Windows 原生 DWM 最大化、还原、最小化与关闭动画及 Snap Assist；
+     - macOS 通过 Cocoa FullSizeContentView + toggleFullScreen_ / zoom_ / miniaturize_ / close，
+       100% 走 macOS 原生缩放、全屏 Space、程序坞最小化与关闭动画；
+     - 置顶实时字幕小窗（mini_win）保留 DWM/Cocoa 逐像素真透明背景穿透桌面。
+  2. 原生高刷顶栏拖拽与八向边缘缩放，支持拖离最大化、拖至屏幕顶端触发原生最大化、双击顶栏缩放；
+  3. 自动放行本地回环麦克风与剪贴板权限，开启 ALLOW_DOWNLOADS 原生「另存为」导出对话框。
 """
 import base64
 import ctypes
@@ -427,9 +428,10 @@ def _show_error_dialog(message: str) -> None:
         pass
 
 
-# ==================== Win32 / DWM 逐像素真透明与无边框物理定位支持 ====================
+# ==================== Win32 / DWM 原生无边框窗口与透明字幕小窗支持 ====================
 
 _HOOKED_WNDPROCS: dict[int, object] = {}
+_MAIN_BG_BRUSH = None
 
 if sys.platform == "win32":
     class _MONITORINFO(ctypes.Structure):
@@ -466,12 +468,48 @@ if sys.platform == "win32":
             ("rgbReserved", ctypes.c_byte * 32),
         ]
 
+    class _NCCALCSIZE_PARAMS(ctypes.Structure):
+        _fields_ = [
+            ("rgrc", wintypes.RECT * 3),
+            ("lppos", ctypes.c_void_p),
+        ]
+
+    class _MINMAXINFO(ctypes.Structure):
+        _fields_ = [
+            ("ptReserved", wintypes.POINT),
+            ("ptMaxSize", wintypes.POINT),
+            ("ptMaxPosition", wintypes.POINT),
+            ("ptMinTrackSize", wintypes.POINT),
+            ("ptMaxTrackSize", wintypes.POINT),
+        ]
+
+    class _WINDOWPLACEMENT(ctypes.Structure):
+        _fields_ = [
+            ("length", wintypes.UINT),
+            ("flags", wintypes.UINT),
+            ("showCmd", wintypes.UINT),
+            ("ptMinPosition", wintypes.POINT),
+            ("ptMaxPosition", wintypes.POINT),
+            ("rcNormalPosition", wintypes.RECT),
+        ]
+
+    class _APPBARDATA(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("hWnd", wintypes.HWND),
+            ("uCallbackMessage", wintypes.UINT),
+            ("uEdge", wintypes.UINT),
+            ("rc", wintypes.RECT),
+            ("lParam", wintypes.LPARAM),
+        ]
+
     _WNDPROC_TYPE = ctypes.WINFUNCTYPE(
         ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
     )
     _u32 = ctypes.windll.user32
     _g32 = ctypes.windll.gdi32
     _dwm = ctypes.windll.dwmapi
+    _shell32 = ctypes.windll.shell32
 
     _u32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
     _u32.GetWindowLongPtrW.restype = ctypes.c_void_p
@@ -493,20 +531,61 @@ if sys.platform == "win32":
         wintypes.HWND, ctypes.c_void_p, wintypes.HRGN, wintypes.UINT
     ]
     _u32.RedrawWindow.restype = wintypes.BOOL
+    _u32.IsZoomed.argtypes = [wintypes.HWND]
+    _u32.IsZoomed.restype = wintypes.BOOL
+    _u32.IsIconic.argtypes = [wintypes.HWND]
+    _u32.IsIconic.restype = wintypes.BOOL
+    _u32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    _u32.PostMessageW.restype = wintypes.BOOL
+    _u32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    _u32.ShowWindow.restype = wintypes.BOOL
+    _u32.SetWindowPos.argtypes = [
+        wintypes.HWND,
+        wintypes.HWND,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.UINT,
+    ]
+    _u32.SetWindowPos.restype = wintypes.BOOL
+    _u32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+    _u32.MonitorFromWindow.restype = wintypes.HMONITOR
+    _u32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(_MONITORINFO)]
+    _u32.GetMonitorInfoW.restype = wintypes.BOOL
+    _u32.GetWindowPlacement.argtypes = [wintypes.HWND, ctypes.POINTER(_WINDOWPLACEMENT)]
+    _u32.GetWindowPlacement.restype = wintypes.BOOL
+    _u32.SetWindowPlacement.argtypes = [wintypes.HWND, ctypes.POINTER(_WINDOWPLACEMENT)]
+    _u32.SetWindowPlacement.restype = wintypes.BOOL
 
     _g32.GetStockObject.argtypes = [ctypes.c_int]
     _g32.GetStockObject.restype = wintypes.HBRUSH
+    _g32.CreateSolidBrush.argtypes = [wintypes.DWORD]
+    _g32.CreateSolidBrush.restype = wintypes.HBRUSH
     _g32.CreateRectRgn.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
     _g32.CreateRectRgn.restype = wintypes.HRGN
     _g32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
     _g32.DeleteObject.restype = wintypes.BOOL
 
+    _shell32.SHAppBarMessage.argtypes = [wintypes.DWORD, ctypes.POINTER(_APPBARDATA)]
+    _shell32.SHAppBarMessage.restype = ctypes.c_size_t
+
+
+def _get_main_bg_brush():
+    """缓存与前端画布一致的 #F5F6F7 背景画刷（BGR=0x00F7F6F5），避免 DWM 原生动画期间擦除闪烁。"""
+    global _MAIN_BG_BRUSH
+    if sys.platform != "win32":
+        return None
+    if _MAIN_BG_BRUSH is None:
+        _MAIN_BG_BRUSH = _g32.CreateSolidBrush(0x00F7F6F5)
+    return _MAIN_BG_BRUSH
+
 
 def _apply_dwm_alpha_and_frameless(hwnd: int) -> None:
     """
-    1. 子类化宿主 Form 的 WndProc，拦截 WinForms 默认 #F0F0F0 不透明背景擦除，改用 GDI BLACK_BRUSH 写入 0x00000000(Alpha=0)；
-    2. 通过 DwmExtendFrameIntoClientArea(-1) + DwmEnableBlurBehindWindow(空区域) 开启 DWM 8-bit 逐像素透明合成且不产生毛玻璃模糊；
-    3. 关闭系统默认圆角(33=1)、隐藏系统 1px 矩形边框(34=NONE)、禁用暗色模式云母底色(38=1)。
+    用于置顶实时字幕小窗（mini_win）：
+    1. 子类化宿主 WndProc 填充 Alpha=0 零像素背景；
+    2. 开启 DWM 8-bit 逐像素透明合成且去系统圆角/边框/云母底色，保留桌面歌词镂空穿透效果。
     """
     if sys.platform != "win32" or not hwnd:
         return
@@ -546,8 +625,8 @@ def _apply_dwm_alpha_and_frameless(hwnd: int) -> None:
             if empty_rgn:
                 _g32.DeleteObject(empty_rgn)
 
-        # 3=DWMWA_TRANSITIONS_FORCEDISABLED(禁系统无边框跳变动画), 33=去系统圆角, 34=去1px外框, 38=去云母底色
-        for attr, val in ((3, 1), (33, 1), (34, 0xFFFFFFFE), (38, 1)):
+        # 33=去系统圆角, 34=去1px外框, 38=去云母底色
+        for attr, val in ((33, 1), (34, 0xFFFFFFFE), (38, 1)):
             c_val = ctypes.c_uint32(val)
             _dwm.DwmSetWindowAttribute(
                 h_wnd,
@@ -560,6 +639,155 @@ def _apply_dwm_alpha_and_frameless(hwnd: int) -> None:
         _u32.RedrawWindow(h_wnd, None, None, 0x0585)
     except Exception:
         pass
+
+
+def _apply_win32_main_native_frameless(hwnd: int) -> bool:
+    """
+    为主窗口启用 100% Windows 原生无边框 DWM 窗口语义与系统缩放/最大化/最小化/关闭动画：
+    1. 先挂接 WndProc（WM_NCCALCSIZE / WM_GETMINMAXINFO / WM_NCACTIVATE / WM_NCPAINT / WM_ERASEBKGND）；
+    2. 再恢复 WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX 并触发 SWP_FRAMECHANGED；
+    3. 开启 DWMWA_TRANSITIONS_FORCEDISABLED=0 与 Windows 11 原生圆角/阴影/细边框。
+    """
+    if sys.platform != "win32" or not hwnd:
+        return False
+    try:
+        h_wnd = wintypes.HWND(hwnd)
+
+        if hwnd not in _HOOKED_WNDPROCS:
+            bg_brush = _get_main_bg_brush()
+            orig_proc = _u32.GetWindowLongPtrW(h_wnd, -4)  # GWLP_WNDPROC
+            if orig_proc:
+                def _main_wndproc(h, msg, wp, lp):
+                    if msg == 0x0083:  # WM_NCCALCSIZE
+                        if wp:
+                            params = ctypes.cast(lp, ctypes.POINTER(_NCCALCSIZE_PARAMS))
+                            rc = params.contents.rgrc[0]
+                            if _u32.IsZoomed(h):
+                                hmon = _u32.MonitorFromWindow(h, 2)
+                                if hmon:
+                                    mi = _MONITORINFO()
+                                    mi.cbSize = ctypes.sizeof(_MONITORINFO)
+                                    if _u32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                                        rc.left = mi.rcWork.left
+                                        rc.top = mi.rcWork.top
+                                        rc.right = mi.rcWork.right
+                                        rc.bottom = mi.rcWork.bottom
+                                        if (
+                                            mi.rcWork.left == mi.rcMonitor.left
+                                            and mi.rcWork.top == mi.rcMonitor.top
+                                            and mi.rcWork.right == mi.rcMonitor.right
+                                            and mi.rcWork.bottom == mi.rcMonitor.bottom
+                                        ):
+                                            abd = _APPBARDATA()
+                                            abd.cbSize = ctypes.sizeof(_APPBARDATA)
+                                            state = int(_shell32.SHAppBarMessage(4, ctypes.byref(abd)))
+                                            if state & 0x01:
+                                                abd_pos = _APPBARDATA()
+                                                abd_pos.cbSize = ctypes.sizeof(_APPBARDATA)
+                                                if _shell32.SHAppBarMessage(5, ctypes.byref(abd_pos)):
+                                                    edge = int(abd_pos.uEdge)
+                                                    if edge == 0:
+                                                        rc.left += 1
+                                                    elif edge == 1:
+                                                        rc.top += 1
+                                                    elif edge == 2:
+                                                        rc.right -= 1
+                                                    elif edge == 3:
+                                                        rc.bottom -= 1
+                        return 0
+
+                    if msg == 0x0024:  # WM_GETMINMAXINFO
+                        res = _u32.CallWindowProcW(orig_proc, h, msg, wp, lp)
+                        hmon = _u32.MonitorFromWindow(h, 2)
+                        if hmon and lp:
+                            mi = _MONITORINFO()
+                            mi.cbSize = ctypes.sizeof(_MONITORINFO)
+                            if _u32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                                mmi = ctypes.cast(lp, ctypes.POINTER(_MINMAXINFO))
+                                mmi.contents.ptMaxPosition.x = mi.rcWork.left - mi.rcMonitor.left
+                                mmi.contents.ptMaxPosition.y = mi.rcWork.top - mi.rcMonitor.top
+                                mmi.contents.ptMaxSize.x = mi.rcWork.right - mi.rcWork.left
+                                mmi.contents.ptMaxSize.y = mi.rcWork.bottom - mi.rcWork.top
+                        return res
+
+                    if msg == 0x0086:  # WM_NCACTIVATE
+                        if _u32.IsIconic(h):
+                            return _u32.CallWindowProcW(orig_proc, h, msg, wp, lp)
+                        return _u32.CallWindowProcW(orig_proc, h, msg, wp, -1)
+
+                    if msg == 0x0085:  # WM_NCPAINT
+                        return 0
+
+                    if msg == 0x0014:  # WM_ERASEBKGND
+                        if bg_brush is not None:
+                            rc = wintypes.RECT()
+                            _u32.GetClientRect(h, ctypes.byref(rc))
+                            _u32.FillRect(wintypes.HDC(wp), ctypes.byref(rc), bg_brush)
+                            return 1
+
+                    return _u32.CallWindowProcW(orig_proc, h, msg, wp, lp)
+
+                cb = _WNDPROC_TYPE(_main_wndproc)
+                _HOOKED_WNDPROCS[hwnd] = cb
+                _u32.SetWindowLongPtrW(h_wnd, -4, ctypes.cast(cb, ctypes.c_void_p))
+
+        # 清除 WS_POPUP 并保留标准可缩放窗口样式，使 DWM 原生最大/还原/最小化/关闭动画与 Snap 全部生效
+        GWL_STYLE = -16
+        WS_POPUP = 0x80000000
+        WS_CAPTION = 0x00C00000
+        WS_SYSMENU = 0x00080000
+        WS_THICKFRAME = 0x00040000
+        WS_MINIMIZEBOX = 0x00020000
+        WS_MAXIMIZEBOX = 0x00010000
+        cur_style = int(_u32.GetWindowLongPtrW(h_wnd, GWL_STYLE) or 0)
+        desired_style = (
+            (cur_style & ~WS_POPUP)
+            | WS_CAPTION
+            | WS_SYSMENU
+            | WS_THICKFRAME
+            | WS_MINIMIZEBOX
+            | WS_MAXIMIZEBOX
+        )
+        if desired_style != cur_style:
+            _u32.SetWindowLongPtrW(h_wnd, GWL_STYLE, ctypes.c_void_p(desired_style))
+
+        # SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
+        _u32.SetWindowPos(
+            h_wnd,
+            wintypes.HWND(0),
+            0,
+            0,
+            0,
+            0,
+            0x0020 | 0x0002 | 0x0001 | 0x0004 | 0x0010,
+        )
+
+        margins = _MARGINS(1, 1, 1, 1)
+        _dwm.DwmExtendFrameIntoClientArea(h_wnd, ctypes.byref(margins))
+
+        # 2=DWMWA_NCRENDERING_POLICY (DWMNCRP_ENABLED=2), 3=DWMWA_TRANSITIONS_FORCEDISABLED (0=启用原生动画)
+        attrs: list[tuple[int, int]] = [(2, 2), (3, 0)]
+        try:
+            win_build = int(sys.getwindowsversion().build)
+        except Exception:
+            win_build = 0
+        if win_build >= 22000:
+            # Windows 11: 33=DWMWCP_ROUND(2), 34=边框色(#CFD4DC -> COLORREF 0x00DCD4CF), 38=DWMSBT_NONE(1)
+            attrs.extend([(33, 2), (34, 0x00DCD4CF), (38, 1)])
+        for attr, val in attrs:
+            c_val = ctypes.c_uint32(val)
+            _dwm.DwmSetWindowAttribute(
+                h_wnd,
+                ctypes.c_uint32(attr),
+                ctypes.byref(c_val),
+                ctypes.sizeof(c_val),
+            )
+
+        # RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN
+        _u32.RedrawWindow(h_wnd, None, None, 0x0585)
+        return hwnd in _HOOKED_WNDPROCS
+    except Exception:
+        return False
 
 
 def _get_monitor_work_area(hwnd: int) -> tuple[int, int, int, int] | None:
@@ -629,7 +857,7 @@ def _move_window_only(hwnd: int, x: int, y: int) -> None:
 
 
 def _set_dwm_transitions_disabled(hwnd: int, disabled: bool) -> None:
-    """临时开关 Windows DWM 默认窗口过渡（DWMWA_TRANSITIONS_FORCEDISABLED=3），消除无边框透明窗最小化/关闭时的二次跳变。"""
+    """临时开关 Windows DWM 默认窗口过渡（DWMWA_TRANSITIONS_FORCEDISABLED=3），仅在拖离最大化瞬切或透明小窗隐藏时使用。"""
     if sys.platform != "win32" or not hwnd:
         return
     try:
@@ -642,19 +870,6 @@ def _set_dwm_transitions_disabled(hwnd: int, disabled: bool) -> None:
         )
     except Exception:
         pass
-
-
-def _animate_window_rect(
-    hwnd: int,
-    start_rect: tuple[int, int, int, int],
-    end_rect: tuple[int, int, int, int],
-    duration_s: float = 0.175,
-) -> None:
-    """直接一步设置目标窗口矩形，避免 40 次 Win32 Resize 风暴引发 WebView2 先飞左上角再铺满的错位问题。"""
-    _ = (start_rect, duration_s)
-    if sys.platform != "win32" or not hwnd:
-        return
-    _set_window_rect(hwnd, *end_rect)
 
 
 def _get_cursor_pos() -> tuple[int, int]:
@@ -786,7 +1001,7 @@ def main() -> None:
     try:
         from app.version import APP_VERSION
     except Exception:
-        APP_VERSION = "0.1.18"
+        APP_VERSION = "0.1.19"
     index_html_path = dist_dir / "index.html"
     if index_html_path.is_file():
         dist_fingerprint = hashlib.sha256(index_html_path.read_bytes()).hexdigest()[:10]
@@ -931,7 +1146,13 @@ def main() -> None:
                 on_fullscreen_change=_on_mac_fs if is_main else None,
             )
 
-        diag: dict[str, object] = {"configured": False, "alphaComposited": False}
+        diag: dict[str, object] = {
+            "configured": False,
+            "alphaComposited": False,
+            "nativeFrameless": False,
+            "dwmTransitionsEnabled": False,
+            "win32StyleOk": False,
+        }
         native = getattr(win_obj, "native", None)
         if native is None:
             return diag
@@ -945,39 +1166,51 @@ def main() -> None:
 
             def _apply_on_ui() -> None:
                 hwnd = int(native.Handle.ToInt32())
-                _apply_dwm_alpha_and_frameless(hwnd)
-                diag["alphaComposited"] = hwnd in _HOOKED_WNDPROCS
+                if is_main:
+                    diag["nativeFrameless"] = _apply_win32_main_native_frameless(hwnd)
+                    diag["dwmTransitionsEnabled"] = True
+                    cur_style = int(_u32.GetWindowLongPtrW(wintypes.HWND(hwnd), -16) or 0)
+                    req_mask = 0x00C00000 | 0x00080000 | 0x00040000 | 0x00020000 | 0x00010000
+                    diag["win32StyleOk"] = (cur_style & req_mask) == req_mask and (cur_style & 0x80000000) == 0
+                else:
+                    _apply_dwm_alpha_and_frameless(hwnd)
+                    diag["alphaComposited"] = hwnd in _HOOKED_WNDPROCS
 
-                def _on_state_or_activate(*_args) -> None:
-                    cur_hwnd = int(native.Handle.ToInt32())
-                    if native.WindowState == WinForms.FormWindowState.Minimized:
-                        windows[min_key] = True
-                        return
-                    if windows.get(min_key):
-                        windows[min_key] = False
-                        _apply_dwm_alpha_and_frameless(cur_hwnd)
-                        threading.Thread(
-                            target=dispatch_js_event,
-                            args=(target_name, "zhiling:window-restored-from-min", "true"),
-                            daemon=True,
-                        ).start()
+                if not getattr(native, "_zhiling_hooks_installed", False):
+                    native._zhiling_hooks_installed = True
 
-                    if is_main and native.WindowState == WinForms.FormWindowState.Maximized:
-                        native.WindowState = WinForms.FormWindowState.Normal
-                        work = _get_monitor_work_area(cur_hwnd)
-                        if work:
-                            if not windows.get("maximized"):
-                                windows["normal_rect"] = _get_window_rect(cur_hwnd)
-                            _set_window_rect(cur_hwnd, *work)
-                            windows["maximized"] = True
+                    def _on_state_or_activate(*_args) -> None:
+                        cur_hwnd = int(native.Handle.ToInt32())
+                        if native.WindowState == WinForms.FormWindowState.Minimized:
+                            windows[min_key] = True
+                            return
+                        if windows.get(min_key):
+                            windows[min_key] = False
+                            if is_main:
+                                _apply_win32_main_native_frameless(cur_hwnd)
+                            else:
+                                _apply_dwm_alpha_and_frameless(cur_hwnd)
                             threading.Thread(
                                 target=dispatch_js_event,
-                                args=("main", "zhiling:window-maximized", "true"),
+                                args=(target_name, "zhiling:window-restored-from-min", "true"),
                                 daemon=True,
                             ).start()
 
-                native.Activated += _on_state_or_activate
-                native.Resize += _on_state_or_activate
+                        if is_main:
+                            is_max = bool(
+                                native.WindowState == WinForms.FormWindowState.Maximized
+                                or _u32.IsZoomed(wintypes.HWND(cur_hwnd))
+                            )
+                            if is_max != bool(windows.get("maximized")):
+                                windows["maximized"] = is_max
+                                threading.Thread(
+                                    target=dispatch_js_event,
+                                    args=("main", "zhiling:window-maximized", "true" if is_max else "false"),
+                                    daemon=True,
+                                ).start()
+
+                    native.Activated += _on_state_or_activate
+                    native.Resize += _on_state_or_activate
 
                 core = getattr(getattr(native, "webview", None), "CoreWebView2", None)
                 if core is not None:
@@ -985,38 +1218,43 @@ def main() -> None:
                     if hasattr(settings, "IsPinchZoomEnabled"):
                         settings.IsPinchZoomEnabled = False
 
-                    def _on_permission(_sender, args) -> None:
-                        uri = str(getattr(args, "Uri", "") or "")
-                        if uri.startswith(f"http://127.0.0.1:{port}") or uri.startswith(
-                            f"http://localhost:{port}"
-                        ):
-                            args.State = CoreWebView2PermissionState.Allow
+                    if not getattr(core, "_zhiling_core_hooks_installed", False):
+                        core._zhiling_core_hooks_installed = True
 
-                    core.PermissionRequested += _on_permission
+                        def _on_permission(_sender, args) -> None:
+                            uri = str(getattr(args, "Uri", "") or "")
+                            if uri.startswith(f"http://127.0.0.1:{port}") or uri.startswith(
+                                f"http://localhost:{port}"
+                            ):
+                                args.State = CoreWebView2PermissionState.Allow
 
-                    last_reload_at = [0.0]
+                        core.PermissionRequested += _on_permission
 
-                    def _on_process_failed(_sender, args) -> None:
-                        kind = str(getattr(args, "ProcessFailedKind", "unknown"))
-                        reason = str(getattr(args, "Reason", ""))
-                        print(
-                            f"[WebView2] ProcessFailed kind={kind} reason={reason}; auto-reloading",
-                            flush=True,
-                        )
-                        now = time.monotonic()
-                        if now - last_reload_at[0] < 3.0:
-                            return
-                        last_reload_at[0] = now
+                        last_reload_at = [0.0]
+
+                        def _on_process_failed(_sender, args) -> None:
+                            kind = str(getattr(args, "ProcessFailedKind", "unknown"))
+                            reason = str(getattr(args, "Reason", ""))
+                            print(
+                                f"[WebView2] ProcessFailed kind={kind} reason={reason}; auto-reloading",
+                                flush=True,
+                            )
+                            now = time.monotonic()
+                            if now - last_reload_at[0] < 3.0:
+                                return
+                            last_reload_at[0] = now
+                            try:
+                                core.Reload()
+                            except Exception:
+                                pass
+
                         try:
-                            core.Reload()
+                            core.ProcessFailed += _on_process_failed
+                            diag["processFailedHooked"] = True
                         except Exception:
-                            pass
-
-                    try:
-                        core.ProcessFailed += _on_process_failed
+                            diag["processFailedHooked"] = False
+                    else:
                         diag["processFailedHooked"] = True
-                    except Exception:
-                        diag["processFailedHooked"] = False
 
                     diag["configured"] = True
 
@@ -1062,9 +1300,8 @@ def main() -> None:
                 return
             hwnd = get_hwnd("main")
             if hwnd:
-                # 保持 DWMWA_TRANSITIONS_FORCEDISABLED=1，杜绝无边框透明窗最小化/唤醒时产生二次大小跳变
-                _set_dwm_transitions_disabled(hwnd, True)
-                _u32.ShowWindow(wintypes.HWND(hwnd), 7)  # SW_SHOWMINNOACTIVE
+                # 触发 Windows 原生 DWM 最小化动画 (WM_SYSCOMMAND / SC_MINIMIZE)
+                _u32.PostMessageW(wintypes.HWND(hwnd), 0x0112, 0xF020, 0)
             else:
                 main_win.minimize()  # type: ignore[attr-defined]
 
@@ -1072,89 +1309,18 @@ def main() -> None:
             return bool(windows.get("maximized"))
 
         def prepare_maximize_transition(self) -> dict[str, object]:
-            """协调丝滑全屏/最大化过渡：macOS 触发原生全屏 Space；Windows 返回精确比例供前端 120fps GPU FLIP 展开/收起。"""
-            if sys.platform == "darwin":
-                from desktop_macos import toggle_macos_fullscreen
-                next_max = toggle_macos_fullscreen(windows.get("main"), windows)
-                return {"nativeHandled": True, "maximized": bool(next_max)}
-
-            hwnd = get_hwnd("main")
-            if not hwnd:
-                return {"nativeHandled": True, "maximized": bool(windows.get("maximized"))}
-
-            work = _get_monitor_work_area(hwnd)
-            cur_rect = _get_window_rect(hwnd)
-            if not work or not cur_rect:
-                next_max = self.toggle_maximize_window()
-                return {"nativeHandled": True, "maximized": bool(next_max)}
-
-            wx, wy, ww, wh = work
-            ww = max(1, ww)
-            wh = max(1, wh)
-
-            if windows.get("maximized"):
-                prev = windows.get("normal_rect")
-                if not (isinstance(prev, tuple) and len(prev) == 4):
-                    scale = _get_window_dpi_scale(hwnd)
-                    pw, ph = min(ww - 40, int(1400 * scale)), min(wh - 40, int(880 * scale))
-                    prev = (wx + (ww - pw) // 2, wy + (wh - ph) // 2, pw, ph)
-                    windows["normal_rect"] = prev
-                nx, ny, nw, nh = prev
-                windows["maximized"] = False
-                return {
-                    "nativeHandled": False,
-                    "maximized": False,
-                    "dxPct": round((nx - wx) / ww * 100.0, 4),
-                    "dyPct": round((ny - wy) / wh * 100.0, 4),
-                    "scaleX": round(max(0.2, min(1.0, nw / ww)), 5),
-                    "scaleY": round(max(0.2, min(1.0, nh / wh)), 5),
-                }
-
-            sx, sy, sw, sh = cur_rect
-            windows["normal_rect"] = cur_rect
-            windows["pending_max_rect"] = (wx, wy, ww, wh)
-            windows["maximized"] = True
-            # 暂不立即改变 HWND，交由前端挂载 resize 首帧同步钩子后再调用 commit_maximize_rect()，实现零闪烁 120fps GPU FLIP
-            return {
-                "nativeHandled": False,
-                "maximized": True,
-                "dxPct": round((sx - wx) / ww * 100.0, 4),
-                "dyPct": round((sy - wy) / wh * 100.0, 4),
-                "scaleX": round(max(0.2, min(1.0, sw / ww)), 5),
-                "scaleY": round(max(0.2, min(1.0, sh / wh)), 5),
-            }
-
-        def commit_maximize_rect(self) -> bool:
-            """前端挂好首帧 resize FLIP 钩子后一步原子将透明宿主铺满工作区（杜绝 1 帧左上角闪烁）。"""
-            if sys.platform != "win32":
-                return True
-            hwnd = get_hwnd("main")
-            target = windows.pop("pending_max_rect", None)
-            if not (isinstance(target, tuple) and len(target) == 4):
-                target = _get_monitor_work_area(hwnd) if hwnd else None
-            if hwnd and isinstance(target, tuple) and len(target) == 4 and windows.get("maximized"):
-                _set_window_rect(hwnd, *target)
-                return True
-            return False
-
-        def commit_restore_rect(self) -> bool:
-            """Windows GPU 还原动效结束后一步原子收回透明宿主至浮动圆角坐标。"""
-            if sys.platform != "win32":
-                return True
-            hwnd = get_hwnd("main")
-            prev = windows.get("normal_rect")
-            if hwnd and isinstance(prev, tuple) and len(prev) == 4 and not windows.get("maximized"):
-                _set_window_rect(hwnd, *prev)
-                return True
-            return False
+            """走 Windows / macOS 系统原生最大化或全屏过渡（无前端假缩放）。"""
+            next_max = self.toggle_maximize_window()
+            return {"nativeHandled": True, "maximized": bool(next_max)}
 
         def zoom_window(self) -> dict[str, object]:
-            """双击顶栏：macOS 使用 NSAnimationContext 平滑铺满工作区；Windows 复用 GPU FLIP 最大化/还原。"""
+            """双击顶栏：macOS 走原生 zoom_(None)；Windows 走原生 SC_MAXIMIZE/SC_RESTORE。"""
             if sys.platform == "darwin":
                 from desktop_macos import toggle_macos_zoom
                 next_max = toggle_macos_zoom(windows.get("main"), windows)
                 return {"nativeHandled": True, "maximized": bool(next_max)}
-            return self.prepare_maximize_transition()
+            next_max = self.toggle_maximize_window()
+            return {"nativeHandled": True, "maximized": bool(next_max)}
 
         def toggle_maximize_window(self) -> bool:
             if sys.platform == "darwin":
@@ -1163,28 +1329,12 @@ def main() -> None:
             hwnd = get_hwnd("main")
             if not hwnd:
                 return False
-            cur_rect = _get_window_rect(hwnd)
-            if windows.get("maximized"):
-                prev = windows.get("normal_rect")
-                windows["maximized"] = False
-                if isinstance(prev, tuple) and len(prev) == 4:
-                    _set_window_rect(hwnd, *prev)
-                else:
-                    main_win = windows.get("main")
-                    if main_win is not None:
-                        main_win.restore()  # type: ignore[attr-defined]
-            else:
-                if cur_rect:
-                    windows["normal_rect"] = cur_rect
-                work = _get_monitor_work_area(hwnd)
-                windows["maximized"] = True
-                if work:
-                    _set_window_rect(hwnd, *work)
-                else:
-                    main_win = windows.get("main")
-                    if main_win is not None:
-                        main_win.maximize()  # type: ignore[attr-defined]
-            return bool(windows["maximized"])
+            was_max = bool(_u32.IsZoomed(wintypes.HWND(hwnd)))
+            next_max = not was_max
+            windows["maximized"] = next_max
+            # WM_SYSCOMMAND: SC_RESTORE (0xF120) / SC_MAXIMIZE (0xF030)，触发 Windows 原生 DWM 最大化/还原动画
+            _u32.PostMessageW(wintypes.HWND(hwnd), 0x0112, 0xF120 if was_max else 0xF030, 0)
+            return next_max
 
         def close_window(self) -> None:
             mini_win = windows.pop("mini", None)
@@ -1209,11 +1359,9 @@ def main() -> None:
                 return
             hwnd = get_hwnd("main")
             if hwnd:
-                _set_dwm_transitions_disabled(hwnd, True)
-                try:
-                    _u32.ShowWindow(wintypes.HWND(hwnd), 0)  # SW_HIDE
-                except Exception:
-                    pass
+                # 触发 Windows 原生 DWM 关闭动画 (WM_SYSCOMMAND / SC_CLOSE)
+                if _u32.PostMessageW(wintypes.HWND(hwnd), 0x0112, 0xF060, 0):
+                    return
             try:
                 main_win.destroy()  # type: ignore[attr-defined]
             except Exception:
@@ -1239,7 +1387,9 @@ def main() -> None:
                 nonlocal rect, start_cx, start_cy
                 rx, ry, rw, rh = rect
                 last_cx, last_cy = start_cx, start_cy
-                started_maximized = target == "main" and bool(windows.get("maximized"))
+                started_maximized = target == "main" and (
+                    bool(windows.get("maximized")) or bool(_u32.IsZoomed(wintypes.HWND(hwnd)))
+                )
 
                 deadline = time.perf_counter() + 0.12
                 while not _is_primary_mouse_down() and time.perf_counter() < deadline:
@@ -1251,33 +1401,53 @@ def main() -> None:
                         if started_maximized:
                             if abs(cx - start_cx) >= 6 or abs(cy - start_cy) >= 6:
                                 started_maximized = False
-                                windows["maximized"] = False
-                                saved = windows.get("normal_rect")
-                                if isinstance(saved, tuple) and len(saved) == 4:
-                                    _, _, nw, nh = saved
+                                wp = _WINDOWPLACEMENT()
+                                wp.length = ctypes.sizeof(_WINDOWPLACEMENT)
+                                scale = _get_window_dpi_scale(hwnd)
+                                if _u32.GetWindowPlacement(wintypes.HWND(hwnd), ctypes.byref(wp)):
+                                    norm = wp.rcNormalPosition
+                                    nw = max(int(1024 * scale), norm.right - norm.left)
+                                    nh = max(int(680 * scale), norm.bottom - norm.top)
                                 else:
-                                    scale = _get_window_dpi_scale(hwnd)
+                                    wp = None
                                     nw, nh = int(1400 * scale), int(880 * scale)
                                 ratio_x = max(0.12, min(0.88, (cx - rx) / max(1, rw)))
                                 rx = int(cx - nw * ratio_x)
-                                ry = max(0, int(cy - 22 * _get_window_dpi_scale(hwnd)))
+                                ry = max(0, int(cy - 22 * scale))
                                 rw, rh = nw, nh
                                 start_cx, start_cy = cx, cy
-                                _set_window_rect(hwnd, rx, ry, rw, rh)
+                                _set_dwm_transitions_disabled(hwnd, True)
+                                try:
+                                    if wp is not None:
+                                        wp.showCmd = 1  # SW_SHOWNORMAL
+                                        wp.rcNormalPosition = wintypes.RECT(rx, ry, rx + rw, ry + rh)
+                                        _u32.SetWindowPlacement(wintypes.HWND(hwnd), ctypes.byref(wp))
+                                    else:
+                                        _u32.ShowWindow(wintypes.HWND(hwnd), 9)  # SW_RESTORE
+                                    _set_window_rect(hwnd, rx, ry, rw, rh)
+                                finally:
+                                    _set_dwm_transitions_disabled(hwnd, False)
+                                windows["maximized"] = False
                                 dispatch_js_event("main", "zhiling:window-maximized", "false")
                         else:
                             _move_window_only(hwnd, rx + (cx - start_cx), ry + (cy - start_cy))
                         last_cx, last_cy = cx, cy
                     time.sleep(0.002)
 
-                # 主窗口拖到当前显示器最顶端边缘松手时，触发与按钮一致的丝滑 GPU FLIP 贴边最大化
-                if target == "main" and not windows.get("maximized") and windows.get("drag_token") == token:
+                # 主窗口拖到当前显示器最顶端边缘松手时，触发 Windows 原生 DWM 最大化动画
+                if (
+                    target == "main"
+                    and not windows.get("maximized")
+                    and not _u32.IsZoomed(wintypes.HWND(hwnd))
+                    and windows.get("drag_token") == token
+                ):
                     end_cx, end_cy = _get_cursor_pos()
                     if abs(end_cx - start_cx) > 8 or abs(end_cy - start_cy) > 8:
                         work = _get_monitor_work_area(hwnd)
                         cur_now = _get_window_rect(hwnd)
                         if work and cur_now and end_cy <= work[1] + 4:
-                            dispatch_js_event("main", "zhiling:trigger-maximize", "true")
+                            windows["maximized"] = True
+                            _u32.PostMessageW(wintypes.HWND(hwnd), 0x0112, 0xF030, 0)
 
             threading.Thread(target=_drag_loop, name="zhiling-win32-drag", daemon=True).start()
             return True
@@ -1590,10 +1760,10 @@ def main() -> None:
                         except Exception:
                             pass
                         # SW_SHOWNOACTIVATE = 4; HWND_TOPMOST = -1; SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOSIZE|SWP_SHOWWINDOW
-                        _u32.ShowWindow(ctypes.c_void_p(alert_hwnd), 4)
+                        _u32.ShowWindow(wintypes.HWND(alert_hwnd), 4)
                         _u32.SetWindowPos(
-                            ctypes.c_void_p(alert_hwnd),
-                            ctypes.c_void_p(-1),
+                            wintypes.HWND(alert_hwnd),
+                            wintypes.HWND(-1),
                             0,
                             0,
                             0,
@@ -1728,7 +1898,9 @@ def main() -> None:
         height=880,
         min_size=(1024, 680),
         frameless=True,
-        transparent=True,
+        transparent=(sys.platform == "darwin"),
+        background_color="#F5F6F7",
+        shadow=True,
         easy_drag=False,
         text_select=True,
         hidden=is_self_test,
@@ -1737,9 +1909,27 @@ def main() -> None:
     windows["main"] = main_win
 
     def on_main_shown() -> None:
-        hwnd = get_hwnd("main")
-        if hwnd:
-            _apply_dwm_alpha_and_frameless(hwnd)
+        if sys.platform != "win32":
+            return
+        native = getattr(main_win, "native", None)
+        if native is None:
+            return
+        try:
+            from System import Action  # type: ignore
+
+            def _apply_shown() -> None:
+                cur_hwnd = int(native.Handle.ToInt32())
+                if cur_hwnd:
+                    _apply_win32_main_native_frameless(cur_hwnd)
+
+            if native.InvokeRequired:
+                native.Invoke(Action(_apply_shown))
+            else:
+                _apply_shown()
+        except Exception:
+            hwnd = get_hwnd("main")
+            if hwnd:
+                _apply_win32_main_native_frameless(hwnd)
 
     def on_main_loaded() -> None:
         configure_native_webview(main_win, is_main=True)
@@ -1760,7 +1950,7 @@ def main() -> None:
     main_win.events.closed += on_main_closed
 
     def self_test_worker() -> None:
-        report: dict[str, object] = {"ok": False, "port": port}
+        report: dict[str, object] = {"ok": False, "port": port, "platform": sys.platform}
         try:
             main_win.events.loaded.wait(12)
             diag = configure_native_webview(main_win, is_main=True)
@@ -1789,7 +1979,7 @@ def main() -> None:
             ui_probe = main_win.evaluate_js(
                 """(() => {
                   const root = document.getElementById('root');
-                  const shell = root && root.firstElementChild && root.firstElementChild.querySelector('.rounded-\\\\[16px\\\\]');
+                  const shell = root && root.firstElementChild && root.firstElementChild.querySelector('.rounded-\\\\[16px\\\\], .rounded-none');
                   return {
                     domLen: root ? root.innerHTML.length : 0,
                     hasDesktopClass: document.documentElement.classList.contains('desktop-shell-mode'),
@@ -1817,18 +2007,30 @@ def main() -> None:
                 report["miniOverlayProbe"] = mini_probe
                 bridge.close_mini_overlay()
 
+            platform_main_ok = (
+                (
+                    diag.get("nativeFrameless") is True
+                    and diag.get("dwmTransitionsEnabled") is True
+                    and diag.get("win32StyleOk") is True
+                )
+                if sys.platform == "win32"
+                else (
+                    diag.get("alphaComposited") is True
+                    and isinstance(ui_probe, dict)
+                    and ui_probe.get("bodyBg") == "rgba(0, 0, 0, 0)"
+                    and ui_probe.get("borderRadius") == "16px"
+                )
+            )
             report["ok"] = bool(
                 report.get("rootHttpStatus") == 200
                 and report.get("settingsOk")
                 and report.get("sessionsOk")
                 and report.get("wasapiOk")
-                and diag.get("alphaComposited") is True
+                and platform_main_ok
                 and isinstance(ui_probe, dict)
                 and ui_probe.get("domLen", 0) > 100
                 and ui_probe.get("hasDesktopClass") is True
                 and ui_probe.get("hasDragBridge") is True
-                and ui_probe.get("bodyBg") == "rgba(0, 0, 0, 0)"
-                and ui_probe.get("borderRadius") == "16px"
                 and isinstance(report.get("miniOverlayProbe"), dict)
                 and report["miniOverlayProbe"].get("bodyBg") == "rgba(0, 0, 0, 0)"  # type: ignore[index]
             )

@@ -552,6 +552,104 @@ class MacOSPortTests(unittest.TestCase):
                 self.assertEqual(ws["messages"][0]["content"], "Legacy reply")
                 self.assertFalse(ws.get("hasAudio", False))
 
+    def test_macos_native_zoom_and_fullscreen_without_custom_animation(self):
+        import sys
+        import types
+        import backend.desktop_macos as desktop_macos
+
+        class FakeNsWindow:
+            def __init__(self, mask: int = 0):
+                self._mask = mask
+                self.calls: list[tuple[str, object]] = []
+
+            def styleMask(self):
+                return self._mask
+
+            def zoom_(self, sender):
+                self.calls.append(("zoom_", sender))
+
+            def toggleFullScreen_(self, sender):
+                self.calls.append(("toggleFullScreen_", sender))
+                self._mask ^= 1 << 14
+
+        fake_appkit = types.SimpleNamespace(NSWindowStyleMaskFullScreen=(1 << 14))
+        win = FakeNsWindow(mask=0)
+        state: dict[str, object] = {"maximized": False}
+
+        with (
+            patch.dict(sys.modules, {"AppKit": fake_appkit}),
+            patch.object(desktop_macos, "_get_ns_window", return_value=win),
+            patch.object(desktop_macos, "_run_on_main_thread", side_effect=lambda fn, wait=True: fn()),
+        ):
+            # Normal window double-click zoom uses native ns_win.zoom_(None) directly
+            zoomed_fs = desktop_macos.toggle_macos_zoom(object(), state)
+            self.assertFalse(zoomed_fs)
+            self.assertEqual(state["maximized"], False)
+            self.assertEqual(win.calls[-1], ("zoom_", None))
+
+            # Green button toggles native macOS Space fullscreen
+            entered = desktop_macos.toggle_macos_fullscreen(object(), state)
+            self.assertTrue(entered)
+            self.assertEqual(state["maximized"], True)
+            self.assertEqual(win.calls[-1], ("toggleFullScreen_", None))
+
+            # Double-click while in native fullscreen exits fullscreen via toggleFullScreen_(None)
+            exited = desktop_macos.toggle_macos_zoom(object(), state)
+            self.assertFalse(exited)
+            self.assertEqual(state["maximized"], False)
+            self.assertEqual(win.calls[-1], ("toggleFullScreen_", None))
+
+        macos_src = (Path(__file__).resolve().parents[1] / "desktop_macos.py").read_text(encoding="utf-8")
+        self.assertNotIn("NSAnimationContext", macos_src)
+
+    def test_windows_and_frontend_use_native_window_transitions_without_flip(self):
+        repo_root = Path(__file__).resolve().parents[2]
+        shell_src = (repo_root / "backend" / "desktop_shell.py").read_text(encoding="utf-8")
+        for required in (
+            "0x0083",  # WM_NCCALCSIZE
+            "0x0024",  # WM_GETMINMAXINFO
+            "(3, 0)",  # DWMWA_TRANSITIONS_FORCEDISABLED = 0
+            "0x0112, 0xF030",  # SC_MAXIMIZE
+            "0x0112, 0xF120",  # SC_RESTORE
+            "0x0112, 0xF020",  # SC_MINIMIZE
+            "0x0112, 0xF060",  # SC_CLOSE
+        ):
+            self.assertIn(required, shell_src)
+        for forbidden in (
+            "_animate_window_rect",
+            "commit_maximize_rect",
+            "commit_restore_rect",
+            "dxPct",
+            "dyPct",
+            "scaleX",
+            "scaleY",
+        ):
+            self.assertNotIn(forbidden, shell_src)
+
+        frontend_checks = {
+            repo_root / "src" / "App.tsx": (
+                "isFlipping",
+                "runSmoothMaximizeOrZoom",
+                "zhiling:trigger-maximize",
+                "windowMotion",
+            ),
+            repo_root / "src" / "components" / "ui" / "WindowControls.tsx": (
+                "zhiling:trigger-maximize",
+                "windowMotion",
+                "setWindowMotion",
+            ),
+            repo_root / "src" / "components" / "home" / "HomeWorkspace.tsx": (
+                "handleHeaderDoubleClick",
+            ),
+            repo_root / "src" / "components" / "classroom" / "ClassroomView.tsx": (
+                "handleHeaderDoubleClick",
+            ),
+        }
+        for path, forbidden_tokens in frontend_checks.items():
+            text = path.read_text(encoding="utf-8")
+            for token in forbidden_tokens:
+                self.assertNotIn(token, text, f"Unexpected {token!r} in {path}")
+
 
 if __name__ == "__main__":
     unittest.main()

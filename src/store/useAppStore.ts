@@ -303,7 +303,6 @@ interface AppStoreState {
   onlyBookmarksFilter: boolean;
   transcriptBatchDeleteMode: boolean;
   windowMaximized: boolean;
-  windowMotion: 'entering' | 'idle' | 'minimizing' | 'minimized-hidden' | 'closing';
 
   // 全局设置状态与 WebRTC AEC3 组件状态
   settings: AppSettings | null;
@@ -401,9 +400,6 @@ interface AppStoreState {
   setOnlyBookmarksFilter: (val: boolean) => void;
   setTranscriptBatchDeleteMode: (active: boolean) => void;
   setWindowMaximized: (val: boolean) => void;
-  setWindowMotion: (
-    motion: 'entering' | 'idle' | 'minimizing' | 'minimized-hidden' | 'closing'
-  ) => void;
   retranscribeSessionGap: () => Promise<void>;
   setImportAudioModalOpen: (open: boolean) => void;
   importAudioSession: (
@@ -757,7 +753,6 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     onlyBookmarksFilter: false,
     transcriptBatchDeleteMode: false,
     windowMaximized: false,
-    windowMotion: 'entering',
 
     settings: null,
     aec3Addon: null,
@@ -1846,8 +1841,6 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     setTranscriptBatchDeleteMode: (active) => set({ transcriptBatchDeleteMode: active }),
 
     setWindowMaximized: (val) => set({ windowMaximized: val }),
-
-    setWindowMotion: (motion) => set({ windowMotion: motion }),
 
     updateAudioPlaybackState: (patch) => {
       set((state) => ({

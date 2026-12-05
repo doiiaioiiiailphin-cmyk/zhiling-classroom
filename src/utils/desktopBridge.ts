@@ -92,10 +92,6 @@ export type DesktopWindowOpMode =
 export interface MaximizeTransitionPlan {
   nativeHandled: boolean;
   maximized: boolean;
-  dxPct?: number;
-  dyPct?: number;
-  scaleX?: number;
-  scaleY?: number;
 }
 
 export interface DesktopBridgeApi {
@@ -103,8 +99,6 @@ export interface DesktopBridgeApi {
   minimize_window?: () => Promise<void>;
   toggle_maximize_window?: () => Promise<boolean>;
   prepare_maximize_transition?: () => Promise<MaximizeTransitionPlan>;
-  commit_maximize_rect?: () => Promise<boolean>;
-  commit_restore_rect?: () => Promise<boolean>;
   zoom_window?: () => Promise<MaximizeTransitionPlan>;
   is_window_maximized?: () => Promise<boolean>;
   close_window?: () => Promise<void>;
