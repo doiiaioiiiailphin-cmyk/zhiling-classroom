@@ -483,6 +483,29 @@ data class DesktopHotkeys(
 )
 
 @Serializable
+data class QaSandboxSettings(
+    val enabled: Boolean = true,
+    val runtimeMode: String = "auto",
+    val maxSteps: Int = 16,
+    val stepTimeoutSeconds: Int = 30,
+    val allowNetwork: Boolean = false,
+    val dockerImage: String = "python:3.12-slim",
+)
+
+@Serializable
+data class QaSandboxRuntimeStatus(
+    val ready: Boolean = true,
+    val activeBackend: String = "local",
+    val pythonExecutable: String = "",
+    val pythonVersion: String = "",
+    val installedPackages: List<String> = emptyList(),
+    val dockerAvailable: Boolean = false,
+    val managedAddonInstalled: Boolean = true,
+    val managedAddonSizeBytes: Long = 0L,
+    val libreofficeAvailable: Boolean = false,
+)
+
+@Serializable
 data class AppSettings(
     val selectedLlmProviderId: String = "deepseek",
     val llmProviders: Map<String, LLMProviderConfig> = emptyMap(),
@@ -505,6 +528,7 @@ data class AppSettings(
     val enableVadAutoPause: Boolean = false,
     val autoSaveSession: Boolean = true,
     val defaultExportFormat: String = "markdown",
+    val qaSandbox: QaSandboxSettings = QaSandboxSettings(),
 )
 
 @Serializable

@@ -150,7 +150,7 @@ class MainActivity : AppCompatActivity() {
             val port = svc.serverPort
             if (port > 0 && !webLoaded) {
                 webLoaded = true
-                webView.loadUrl("http://127.0.0.1:$port/?platform=android")
+                webView.loadUrl("http://127.0.0.1:$port/?platform=android&v=${BuildConfig.APP_VERSION_NAME}")
             }
         }
 
@@ -187,6 +187,7 @@ class MainActivity : AppCompatActivity() {
                 cacheMode = WebSettings.LOAD_DEFAULT
                 textZoom = 100
             }
+            clearCache(true)
             addJavascriptInterface(AndroidJsBridge(), "ZhilingAndroid")
             webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {

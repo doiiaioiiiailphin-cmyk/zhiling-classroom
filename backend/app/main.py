@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 import httpx
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.exc import IntegrityError, OperationalError
 from starlette.datastructures import Headers
@@ -209,11 +209,13 @@ def create_app(
 
         @app.get("/")
         async def serve_spa_root():
-            return FileResponse(
-                resolved_dist / "index.html",
+            html = (resolved_dist / "index.html").read_text(encoding="utf-8")
+            return HTMLResponse(
+                html,
                 headers={
-                    "Cache-Control": "no-store, no-cache, must-revalidate",
+                    "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
                     "Pragma": "no-cache",
+                    "Expires": "0",
                 },
             )
 

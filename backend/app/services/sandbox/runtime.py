@@ -60,20 +60,139 @@ class ToolExecResult:
     new_artifacts: list[ChatArtifactItem] = field(default_factory=list)
 
 
-def _find_libreoffice() -> str | None:
-    for candidate in ("soffice", "libreoffice"):
-        found = shutil.which(candidate)
+def _candidate_bin_dirs() -> tuple[Path, ...]:
+    home = Path.home()
+    if sys.platform == "darwin":
+        return (
+            Path("/opt/homebrew/bin"),
+            Path("/usr/local/bin"),
+            home / ".local" / "bin",
+            home / ".cargo" / "bin",
+            Path("/Applications/Docker.app/Contents/Resources/bin"),
+            Path("/Applications/LibreOffice.app/Contents/MacOS"),
+            Path("/Library/Frameworks/Python.framework/Versions/Current/bin"),
+            Path("/usr/bin"),
+        )
+    if sys.platform == "win32":
+        local_app = Path(os.environ.get("LOCALAPPDATA") or str(home / "AppData" / "Local"))
+        return (
+            home / ".local" / "bin",
+            home / ".cargo" / "bin",
+            local_app / "Programs" / "uv",
+            local_app / "Programs" / "Python" / "Python312",
+            Path(r"C:\Program Files\LibreOffice\program"),
+            Path(r"C:\Program Files\Docker\Docker\resources\bin"),
+        )
+    return (
+        home / ".local" / "bin",
+        home / ".cargo" / "bin",
+        Path("/usr/local/bin"),
+        Path("/usr/bin"),
+    )
+
+
+def _find_executable(names: tuple[str, ...], extra_dirs: tuple[Path, ...] = ()) -> str | None:
+    for name in names:
+        found = shutil.which(name)
         if found:
             return found
-    if sys.platform == "win32":
-        win_default = Path(r"C:\Program Files\LibreOffice\program\soffice.exe")
-        if win_default.is_file():
-            return str(win_default)
-    elif sys.platform == "darwin":
-        mac_default = Path("/Applications/LibreOffice.app/Contents/MacOS/soffice")
-        if mac_default.is_file():
-            return str(mac_default)
+    exts = (".exe", ".cmd", "") if sys.platform == "win32" else ("",)
+    for directory in (*extra_dirs, *_candidate_bin_dirs()):
+        if not directory.is_dir():
+            continue
+        for name in names:
+            for ext in exts:
+                if ext and name.lower().endswith(ext):
+                    continue
+                cand = directory / f"{name}{ext}"
+                if cand.is_file() and (sys.platform == "win32" or os.access(cand, os.X_OK)):
+                    return str(cand)
     return None
+
+
+def _find_system_python() -> str | None:
+    candidates: list[str] = []
+    extra_dirs: list[Path] = []
+    has_clt = True
+    if sys.platform == "darwin":
+        extra_dirs.extend([
+            Path("/opt/homebrew/bin"),
+            Path("/usr/local/bin"),
+            Path("/Library/Frameworks/Python.framework/Versions/Current/bin"),
+        ])
+        py_fw = Path("/Library/Frameworks/Python.framework/Versions")
+        if py_fw.is_dir():
+            for ver_dir in sorted(py_fw.iterdir(), reverse=True):
+                if (ver_dir / "bin").is_dir():
+                    extra_dirs.append(ver_dir / "bin")
+        try:
+            has_clt = (
+                Path("/Library/Developer/CommandLineTools/usr/bin/python3").is_file()
+                or subprocess.run(["xcode-select", "-p"], capture_output=True, timeout=2.0, check=False).returncode == 0
+            )
+        except Exception:
+            has_clt = False
+        if has_clt:
+            extra_dirs.append(Path("/usr/bin"))
+    elif sys.platform == "win32":
+        local_py = Path(os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")) / "Programs" / "Python"
+        if local_py.is_dir():
+            for ver_dir in sorted(local_py.iterdir(), reverse=True):
+                extra_dirs.append(ver_dir)
+
+    names = (
+        ("python3.12", "python3.13", "python3.11", "python3", "python")
+        if sys.platform != "win32"
+        else ("python3.12", "python3.11", "python", "python3")
+    )
+    seen: set[str] = set()
+    for name in names:
+        found = shutil.which(name)
+        if found and found not in seen:
+            if sys.platform == "darwin" and found == "/usr/bin/python3" and not has_clt:
+                continue
+            seen.add(found)
+            candidates.append(found)
+    exts = (".exe", "") if sys.platform == "win32" else ("",)
+    for directory in extra_dirs:
+        if not directory.is_dir():
+            continue
+        for name in names:
+            for ext in exts:
+                if ext and name.lower().endswith(ext):
+                    continue
+                cand = directory / f"{name}{ext}"
+                if cand.is_file():
+                    s = str(cand)
+                    if s not in seen:
+                        seen.add(s)
+                        candidates.append(s)
+
+    frozen_exe = str(Path(sys.executable).resolve())
+    for cand in candidates:
+        try:
+            if str(Path(cand).resolve()) == frozen_exe:
+                continue
+            proc = subprocess.run(
+                [cand, "-c", "import sys, venv; print(f'{sys.version_info[0]}.{sys.version_info[1]}')"],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=False,
+            )
+            if proc.returncode == 0:
+                parts = proc.stdout.strip().split(".")
+                if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                    major, minor = int(parts[0]), int(parts[1])
+                    if major == 3 and 10 <= minor <= 14:
+                        return cand
+        except Exception:
+            continue
+    return None
+
+
+def _find_libreoffice() -> str | None:
+    return _find_executable(("soffice", "libreoffice"))
 
 
 def _dir_size_bytes(path: Path) -> int:
@@ -129,13 +248,7 @@ class SandboxAddonManager:
         return _dir_size_bytes(self.dir) if self.installed() else 0
 
     def _find_uv(self) -> str | None:
-        uv_exe = shutil.which("uv")
-        if uv_exe:
-            return uv_exe
-        local_uv = self.dir / "bin" / ("uv.exe" if sys.platform == "win32" else "uv")
-        if local_uv.is_file():
-            return str(local_uv)
-        return None
+        return _find_executable(("uv",), extra_dirs=(self.dir / "bin",))
 
     async def download_stream(self) -> AsyncIterator[dict]:
         async with self._lock:
@@ -152,13 +265,17 @@ class SandboxAddonManager:
 
             self.dir.mkdir(parents=True, exist_ok=True)
             uv_bin = self._find_uv()
+            sys_python: str | None = None
             if not uv_bin:
-                # Fallback to non-frozen current Python -m uv or -m venv if uv isn't installed globally
-                if getattr(sys, "frozen", False):
+                if not getattr(sys, "frozen", False):
+                    sys_python = sys.executable
+                else:
+                    sys_python = await asyncio.to_thread(_find_system_python)
+                if not sys_python:
                     raise AppError(
                         500,
                         "SANDBOX_UV_NOT_FOUND",
-                        "未检测到 uv 运行时管理器，请先安装 uv (https://docs.astral.sh/uv/) 或启用 Docker 沙盒模式",
+                        "未检测到 uv 或本机 Python (3.10~3.14)，请在「设置 → AI 进阶功能」中先安装 uv (https://docs.astral.sh/uv/) 或启用 Docker 沙盒模式",
                     )
 
             yield {
@@ -172,7 +289,7 @@ class SandboxAddonManager:
             if uv_bin:
                 cmd_venv = [uv_bin, "venv", "--python", "3.12", str(self.venv_dir), "--allow-existing"]
             else:
-                cmd_venv = [sys.executable, "-m", "venv", str(self.venv_dir)]
+                cmd_venv = [sys_python, "-m", "venv", str(self.venv_dir)]
 
             proc = await asyncio.create_subprocess_exec(
                 *cmd_venv,
@@ -216,6 +333,7 @@ class SandboxAddonManager:
                 else:
                     install_cmd = [
                         str(py_target), "-m", "pip", "install",
+                        "--no-input",
                         "-i", mirror,
                         *DOCUMENT_CORE_PACKAGES,
                     ]
@@ -315,7 +433,7 @@ class LocalSandboxRuntime:
             raise AppError(
                 503,
                 "SANDBOX_RUNTIME_NOT_INSTALLED",
-                "本地沙盒 Python 运行时尚未安装，请前往「设置 → 常规设置 → 问答沙盒引擎」一键下载",
+                "本地沙盒 Python 运行时尚未安装，请前往「设置 → AI 进阶功能」一键下载套件",
             )
         workspace.ensure_quota()
 
@@ -453,7 +571,7 @@ class LocalSandboxRuntime:
 
         # 4. Optional pdftoppm for PDF -> PNG page previews
         if cmd == "pdftoppm":
-            ppm_bin = shutil.which("pdftoppm")
+            ppm_bin = _find_executable(("pdftoppm",))
             if not ppm_bin:
                 return SubprocessExecResult(127, "", "系统未安装 pdftoppm", 1)
             positional = [a for a in args if not a.startswith("-")]
@@ -486,11 +604,14 @@ class DockerSandboxRuntime:
         self._cached_available: bool | None = None
         self._cached_at = 0.0
 
+    def _find_docker(self) -> str | None:
+        return _find_executable(("docker",))
+
     def is_available(self) -> bool:
         now_t = time.monotonic()
         if self._cached_available is not None and now_t - self._cached_at < 30.0:
             return self._cached_available
-        docker_bin = shutil.which("docker")
+        docker_bin = self._find_docker()
         if not docker_bin:
             self._cached_available = False
             self._cached_at = now_t
@@ -518,7 +639,7 @@ class DockerSandboxRuntime:
         allow_network: bool,
         cancel_event: asyncio.Event | None,
     ) -> SubprocessExecResult:
-        docker_bin = shutil.which("docker")
+        docker_bin = self._find_docker()
         if not docker_bin:
             raise AppError(503, "DOCKER_UNAVAILABLE", "未检测到 Docker，请切换到本地沙盒模式或启动 Docker Desktop")
         cname = f"zhiling-sb-{uuid4().hex[:10]}"
@@ -729,7 +850,7 @@ class SandboxManager:
             raise AppError(
                 503,
                 "SANDBOX_RUNTIME_NOT_INSTALLED",
-                "当前沙盒运行环境尚未就绪，请前往「设置 → 常规设置 → 问答沙盒引擎」安装组件或开启 Docker",
+                "当前沙盒运行环境尚未就绪，请前往「设置 → AI 进阶功能」安装套件或开启 Docker",
             )
 
         changed = workspace.diff_outputs(before)
@@ -787,7 +908,7 @@ class SandboxManager:
             raise AppError(
                 503,
                 "SANDBOX_RUNTIME_NOT_INSTALLED",
-                "当前沙盒运行环境尚未就绪，请前往「设置 → 常规设置 → 问答沙盒引擎」安装组件或开启 Docker",
+                "当前沙盒运行环境尚未就绪，请前往「设置 → AI 进阶功能」安装套件或开启 Docker",
             )
 
         changed = workspace.diff_outputs(before)

@@ -3,6 +3,7 @@ from io import BytesIO
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 
@@ -717,3 +718,56 @@ class QaAgentEndToEndWorkflowTests(unittest.TestCase):
             elapsed = time.perf_counter() - started
             self.assertLess(elapsed, 6.0)
             self.assertTrue(any(f.get("type") == "done" for f in frames))
+
+    def test_guard_allows_managed_venv_inside_data_dir_while_blocking_db(self):
+        from backend.app.services.sandbox.guard import build_runner_bootstrap_source, build_scrubbed_env
+
+        fake_data_root = (self.root / "app_data").resolve()
+        fake_venv = fake_data_root / "addons" / "qa-sandbox" / "venv"
+        fake_site = fake_venv / "Lib" / "site-packages"
+        fake_site.mkdir(parents=True, exist_ok=True)
+        (fake_site / "pkg_marker.txt").write_text("venv-ok", encoding="utf-8")
+        (fake_data_root / "classroom.sqlite3").write_text("secret-db", encoding="utf-8")
+        (fake_data_root / "other_host.txt").write_text("secret-host", encoding="utf-8")
+
+        ws_root = (self.root / "ws_venv_test").resolve()
+        ws = SandboxWorkspace(ws_root, "sess-venv")
+        bootstrap = build_runner_bootstrap_source(
+            sandbox_root=ws.root,
+            allow_network=False,
+            blocked_data_roots=(fake_data_root,),
+        )
+        runner_path = ws.tmp_dir / "runner.py"
+        script_path = ws.work_dir / "check.py"
+        runner_path.write_text(bootstrap, encoding="utf-8")
+        script_path.write_text(
+            f"""import pathlib
+p_site = pathlib.Path({str(fake_site / 'pkg_marker.txt')!r})
+assert p_site.read_text(encoding='utf-8') == 'venv-ok'
+for forbidden in ({str(fake_data_root / 'classroom.sqlite3')!r}, {str(fake_data_root / 'other_host.txt')!r}):
+    try:
+        pathlib.Path(forbidden).read_text(encoding='utf-8')
+        raise AssertionError(f'should have blocked {{forbidden}}')
+    except PermissionError:
+        pass
+print('GUARD_VENUE_CHECK_PASSED')
+""",
+            encoding="utf-8",
+        )
+        launcher = (
+            "import sys, runpy; "
+            f"sys.prefix = {str(fake_venv)!r}; "
+            f"sys.path.append({str(fake_site)!r}); "
+            f"sys.argv = [{str(runner_path)!r}, {str(script_path)!r}]; "
+            f"runpy.run_path({str(runner_path)!r}, run_name='__main__')"
+        )
+        res = asyncio.run(
+            __import__("backend.app.services.sandbox.guard", fromlist=["run_guarded_subprocess"]).run_guarded_subprocess(
+                [sys.executable, "-c", launcher],
+                cwd=ws.root,
+                env=build_scrubbed_env(ws.root, Path(sys.executable)),
+                timeout_sec=15,
+            )
+        )
+        self.assertEqual(res.exit_code, 0, msg=f"stdout={res.stdout}\nstderr={res.stderr}")
+        self.assertIn("GUARD_VENUE_CHECK_PASSED", res.stdout)

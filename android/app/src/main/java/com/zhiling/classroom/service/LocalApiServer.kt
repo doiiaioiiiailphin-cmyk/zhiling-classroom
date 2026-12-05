@@ -20,6 +20,7 @@ import io.ktor.server.response.*
 import io.ktor.server.routing.*
 import io.ktor.server.websocket.*
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -157,6 +158,11 @@ class LocalApiServer(
                         val sid = call.parameters["sessionId"]!!
                         val req = WireJson.decodeFromString<ChatRequest>(call.receiveText())
                         call.respondSse(aiService.chatStream(sid, req.content, req.attachmentIds))
+                    }
+                    post("/sessions/{sessionId}/chat/cancel") {
+                        call.respondNoContent {
+                            aiService.cancelChat(call.parameters["sessionId"]!!)
+                        }
                     }
                     post("/sessions/{sessionId}/notes/stream") {
                         val sid = call.parameters["sessionId"]!!
@@ -431,6 +437,41 @@ class LocalApiServer(
                     get("/addons/webrtc-aec3") {
                         call.response.header(HttpHeaders.CacheControl, "no-store")
                         call.respondApi { DataEnvelope(Aec3AddonStatus(installed = false)) }
+                    }
+                    get("/addons/qa-sandbox") {
+                        call.response.header(HttpHeaders.CacheControl, "no-store")
+                        call.respondApi {
+                            DataEnvelope(
+                                QaSandboxRuntimeStatus(
+                                    ready = true,
+                                    activeBackend = "local",
+                                    pythonExecutable = "",
+                                    pythonVersion = "",
+                                    installedPackages = emptyList(),
+                                    dockerAvailable = false,
+                                    managedAddonInstalled = true,
+                                    managedAddonSizeBytes = 0L,
+                                    libreofficeAvailable = false,
+                                ),
+                            )
+                        }
+                    }
+                    post("/addons/qa-sandbox/download/stream") {
+                        call.respondSse(
+                            flowOf(
+                                buildJsonObject {
+                                    put("type", "progress")
+                                    put("stage", "ready")
+                                    put("downloadedBytes", 100L)
+                                    put("totalBytes", 100L)
+                                    put("percent", 100)
+                                },
+                                buildJsonObject {
+                                    put("type", "done")
+                                    put("data", true)
+                                },
+                            ),
+                        )
                     }
                     get("/audio/devices") {
                         call.response.header(HttpHeaders.CacheControl, "no-store")

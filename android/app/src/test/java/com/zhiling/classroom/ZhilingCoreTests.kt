@@ -342,4 +342,67 @@ class ZhilingCoreTests {
         assertTrue(spike.velocity.isFinite())
         assertTrue(spike.value in 90.0..580.0)
     }
+
+    @Test
+    fun testQaSandboxSettingsAndChatPromptGenerativeUiToggle() {
+        val defaults = SettingsManager.defaultSettings()
+        assertTrue(defaults.qaSandbox.enabled)
+        assertEquals("auto", defaults.qaSandbox.runtimeMode)
+
+        val disabled = defaults.copy(qaSandbox = defaults.qaSandbox.copy(enabled = false))
+        val encoded = WireJson.encodeToString(AppSettings.serializer(), disabled)
+        val decoded = WireJson.decodeFromString(AppSettings.serializer(), encoded)
+        assertFalse(decoded.qaSandbox.enabled)
+
+        val status = QaSandboxRuntimeStatus(ready = true, activeBackend = "local", managedAddonInstalled = true)
+        val statusJson = WireJson.encodeToString(QaSandboxRuntimeStatus.serializer(), status)
+        assertTrue(statusJson.contains("\"ready\":true"))
+        assertTrue(statusJson.contains("\"managedAddonInstalled\":true"))
+
+        val promptOn = ClassroomAiService.buildChatSystemPrompt(
+            ctxText = "[00:10] 老师：我们先看因果链。",
+            enableGenerativeUi = true,
+            confusedLines = listOf("[00:10] 因果链分支"),
+        )
+        assertTrue(promptOn.contains("```mermaid"))
+        assertTrue(promptOn.contains("flowchart TD"))
+        assertTrue(promptOn.contains("严禁用 `custom-svg` 手绘"))
+        assertTrue(promptOn.contains("学生标记的课堂难点"))
+
+        val promptOff = ClassroomAiService.buildChatSystemPrompt(
+            ctxText = "[00:10] 老师：我们先看因果链。",
+            enableGenerativeUi = false,
+        )
+        assertFalse(promptOff.contains("Generative UI"))
+        assertFalse(promptOff.contains("```mermaid"))
+    }
+
+    @Test
+    fun testSessionExporterSupportsSrtWebVttAndLrc() {
+        val ts = nowIsoUtc()
+        val ws = WorkspacePayload(
+            session = SessionCard("s1", null, "字幕导出测试", "paused", 60, 1, 1, ts, ts),
+            segments = listOf(
+                KnowledgeSegment(
+                    id = "seg1",
+                    sessionId = "s1",
+                    orderIndex = 0,
+                    topicTitle = "第一段",
+                    utterances = listOf(
+                        UtteranceItem("u1", "sp1", "教授", "00:15", 15_000, 20_000, "原始句", "导出字幕正文", true),
+                    ),
+                ),
+            ),
+        )
+        val srt = String(SessionExporter.export(ws, SessionExportRequest(format = "srt")).bytes, Charsets.UTF_8)
+        assertTrue(srt.contains("00:00:15,000 --> 00:00:20,000"))
+        assertTrue(srt.contains("[教授] 导出字幕正文"))
+
+        val vtt = String(SessionExporter.export(ws, SessionExportRequest(format = "vtt")).bytes, Charsets.UTF_8)
+        assertTrue(vtt.startsWith("WEBVTT"))
+        assertTrue(vtt.contains("00:00:15.000 --> 00:00:20.000"))
+
+        val lrc = String(SessionExporter.export(ws, SessionExportRequest(format = "lrc")).bytes, Charsets.UTF_8)
+        assertTrue(lrc.contains("[00:15.00] 教授：导出字幕正文"))
+    }
 }

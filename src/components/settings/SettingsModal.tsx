@@ -305,17 +305,19 @@ export const SettingsModal: React.FC = () => {
               {(qaSandboxCfg.enabled || qaSandboxDownloading) && (
                 <span
                   className={`px-2 py-0.5 rounded-md text-[13px] font-medium ${
-                    qaSandboxStatus?.ready
+                    isAndroid || qaSandboxStatus?.ready
                       ? 'bg-[#EBF9F1] text-[#008744]'
                       : 'bg-[#FFF3E8] text-[#D95B00]'
                   }`}
                 >
-                  {qaSandboxStatus?.ready ? '已就绪' : '待配置'}
+                  {isAndroid || qaSandboxStatus?.ready ? '已就绪' : '待配置'}
                 </span>
               )}
             </div>
             <p className="text-[14px] text-[#646A73] leading-relaxed">
-              开启代码/文档沙盒、逻辑图表与内联交互界面；关闭后仍保留常规问答、文本复制与 HTML 代码预览。
+              {isAndroid
+                ? '开启内联 Mermaid 逻辑图表、结构化数据图与交互式生成界面；关闭后仅保留常规问答、文本复制与 HTML 代码框预览。'
+                : '开启代码/文档沙盒、逻辑图表与内联交互界面；关闭后仍保留常规问答、文本复制与 HTML 代码预览。'}
             </p>
           </div>
           <div className="shrink-0 pt-0.5">
@@ -332,8 +334,21 @@ export const SettingsModal: React.FC = () => {
           </div>
         </div>
 
-        {/* 可选便携运行套件下载行 */}
-        {(qaSandboxCfg.enabled || qaSandboxDownloading) &&
+        {/* Android 端内联引擎说明 */}
+        {isAndroid && qaSandboxCfg.enabled && (
+          <div className={`${rowPad} space-y-1`}>
+            <div className="text-[15px] font-medium text-[#1F2329]">
+              移动端渲染引擎说明
+            </div>
+            <p className="text-[14px] text-[#646A73] leading-relaxed">
+              Android 端已离线内置 Mermaid 逻辑图与生成式交互组件，无需额外安装套件；本地 Python 文档沙盒（PPT / DOCX / XLSX）仅支持 Windows / macOS 桌面端。
+            </p>
+          </div>
+        )}
+
+        {/* 可选便携运行套件下载行（仅桌面端） */}
+        {!isAndroid &&
+          (qaSandboxCfg.enabled || qaSandboxDownloading) &&
           (!qaSandboxStatus?.managedAddonInstalled || qaSandboxDownloading) && (
           <div className={`${rowPad} flex items-center justify-between gap-4 flex-wrap`}>
             <div className="min-w-0 flex-1 space-y-0.5">
@@ -362,8 +377,8 @@ export const SettingsModal: React.FC = () => {
           </div>
         )}
 
-        {/* 执行策略与步数上限 */}
-        {qaSandboxCfg.enabled && (
+        {/* 执行策略与步数上限（仅桌面端） */}
+        {!isAndroid && qaSandboxCfg.enabled && (
           <div className={`${rowPad} grid grid-cols-1 sm:grid-cols-2 gap-4`}>
             <div className="space-y-2">
               <label className="block text-[15px] font-medium text-[#1F2329]">
@@ -418,8 +433,8 @@ export const SettingsModal: React.FC = () => {
           </div>
         )}
 
-        {/* 外网访问开关 */}
-        {qaSandboxCfg.enabled && (
+        {/* 外网访问开关（仅桌面端） */}
+        {!isAndroid && qaSandboxCfg.enabled && (
           <div className={`${rowPad} flex items-start justify-between gap-4`}>
             <div className="min-w-0 flex-1 space-y-0.5">
               <div className="text-[15px] font-medium text-[#1F2329]">
@@ -1593,8 +1608,8 @@ export const SettingsModal: React.FC = () => {
                             </div>
                             <div className="text-[14px] text-[#646A73] truncate mt-0.5">
                               {qaSandboxCfg.enabled
-                                ? qaSandboxStatus?.ready
-                                  ? '已开启 · 运行环境就绪'
+                                ? isAndroid || qaSandboxStatus?.ready
+                                  ? '已开启 · 图表与交互界面就绪'
                                   : '已开启 · 可按需安装套件'
                                 : '已关闭 · 仅保留常规问答'}
                             </div>

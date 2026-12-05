@@ -60,6 +60,10 @@ def build_scrubbed_env(sandbox_root: Path, python_exe: Path) -> dict[str, str]:
         env["PATH"] = f"{python_exe.parent};{win_root}\\System32"
         if os.environ.get("SystemDrive"):
             env["SystemDrive"] = os.environ["SystemDrive"]
+    elif sys.platform == "darwin":
+        env["LANG"] = "en_US.UTF-8"
+        env["LC_ALL"] = "en_US.UTF-8"
+        env["PATH"] = f"{python_exe.parent}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
     else:
         env["LANG"] = "C.UTF-8"
         env["LC_ALL"] = "C.UTF-8"
@@ -87,6 +91,13 @@ def build_runner_bootstrap_source(
             "/System/Library/Fonts",
             "/Library/Fonts",
             "/System/Library",
+            "/opt/homebrew/opt",
+            "/opt/homebrew/Cellar",
+            "/opt/homebrew/Frameworks",
+            "/usr/local/opt",
+            "/usr/local/Cellar",
+            "/Library/Frameworks/Python.framework",
+            "/Applications/Xcode.app/Contents/Developer/Library/Frameworks",
             "/usr/lib",
             "/usr/share",
         ])
@@ -125,6 +136,13 @@ _SENSITIVE_NAMES = frozenset({{
     "settings.key", ".env", ".env.local", "id_rsa", "id_ed25519", "cnb_credentials.json",
 }})
 
+_SENSITIVE_PREFIXES = []
+for _sp in _CFG["sensitive_paths"]:
+    try:
+        _SENSITIVE_PREFIXES.append(pathlib.Path(_sp).resolve())
+    except Exception:
+        pass
+
 _RUNTIME_PREFIXES = []
 for _candidate in (
     getattr(sys, "prefix", None),
@@ -137,16 +155,10 @@ for _candidate in (
     if _candidate and isinstance(_candidate, str):
         try:
             _p = pathlib.Path(_candidate).resolve()
-            if str(_p) not in ("/", "\\\\"):
+            if str(_p) not in ("/", "\\\\") and _p not in _SENSITIVE_PREFIXES:
                 _RUNTIME_PREFIXES.append(_p)
         except Exception:
             pass
-_SENSITIVE_PREFIXES = []
-for _sp in _CFG["sensitive_paths"]:
-    try:
-        _SENSITIVE_PREFIXES.append(pathlib.Path(_sp).resolve())
-    except Exception:
-        pass
 
 def _within(base, target):
     return target == base or base in target.parents
@@ -194,12 +206,12 @@ def _check_read_target(raw):
         raise PermissionError(f"Sandbox blocks access to protected file: {{target.name}}")
     if _within(_SANDBOX_ROOT, target):
         return
-    for sp in _SENSITIVE_PREFIXES:
-        if _within(sp, target):
-            raise PermissionError("Sandbox blocks access to host application data")
     for prefix in _RUNTIME_PREFIXES:
         if _within(prefix, target):
             return
+    for sp in _SENSITIVE_PREFIXES:
+        if _within(sp, target):
+            raise PermissionError("Sandbox blocks access to host application data")
     raise PermissionError(f"Sandbox blocks read outside workspace/runtime: {{target}}")
 
 def _configure_cjk_matplotlib():

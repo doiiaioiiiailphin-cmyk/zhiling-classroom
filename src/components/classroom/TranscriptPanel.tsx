@@ -2642,7 +2642,7 @@ export const TranscriptPanel: React.FC = React.memo(() => {
                   </span>
                 )}
               </div>
-              <p className="text-[14px] leading-relaxed text-[#4E5969] line-clamp-2">
+              <p className="text-[14px] leading-relaxed text-[#4E5969] line-clamp-2 select-text-force">
                 {mobileActionTarget.displayedText}
               </p>
             </div>
@@ -2727,6 +2727,25 @@ export const TranscriptPanel: React.FC = React.memo(() => {
 
             {/* 辅助快捷操作组 */}
             <div className="rounded-2xl border border-[#ECEEF2] bg-[#F8F9FA] divide-y divide-[#ECEEF2] overflow-hidden">
+              <button
+                type="button"
+                data-utterance-action="copy-text"
+                onClick={() => {
+                  const text = mobileActionTarget.displayedText;
+                  setMobileActionTarget(null);
+                  void copyTextToClipboard(text).then((ok) =>
+                    showNotice(
+                      ok ? 'info' : 'error',
+                      ok ? '已复制该条转写文字' : '复制失败，请手动复制'
+                    )
+                  );
+                }}
+                className="w-full min-h-[46px] px-4 py-2.5 flex items-center gap-3 text-[15px] font-medium text-[#1F2329] hover:bg-[#EBF2FF]/60 active:bg-[#EBF2FF] transition-colors cursor-pointer"
+              >
+                <Copy className="w-4 h-4 text-[#4E5969] shrink-0" />
+                <span>复制此句文字</span>
+              </button>
+
               <button
                 type="button"
                 data-utterance-action="ask-ai"

@@ -10,12 +10,16 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.serialization.json.*
+import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.BufferedReader
+import java.io.IOException
 import java.io.InputStreamReader
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 data class ImagePayload(
     val mimeType: String,
@@ -90,6 +94,8 @@ class LlmClient(
         modelId: String,
         systemPrompt: String,
         turns: List<ChatTurn>,
+        cancelFlag: AtomicBoolean? = null,
+        activeCallRef: AtomicReference<Call?>? = null,
     ): Flow<LlmStreamEvent> = flow {
         val base = provider.baseUrl.trim().trimEnd('/')
         val key = provider.apiKey.trim()
@@ -98,9 +104,9 @@ class LlmClient(
         }
 
         when (provider.protocol) {
-            "anthropic" -> streamAnthropic(base, key, modelId, systemPrompt, turns) { emit(it) }
-            "gemini" -> streamGemini(base, key, modelId, systemPrompt, turns) { emit(it) }
-            else -> streamOpenAi(base, key, modelId, systemPrompt, turns) { emit(it) }
+            "anthropic" -> streamAnthropic(base, key, modelId, systemPrompt, turns, cancelFlag, activeCallRef) { emit(it) }
+            "gemini" -> streamGemini(base, key, modelId, systemPrompt, turns, cancelFlag, activeCallRef) { emit(it) }
+            else -> streamOpenAi(base, key, modelId, systemPrompt, turns, cancelFlag, activeCallRef) { emit(it) }
         }
     }.flowOn(Dispatchers.IO)
 
@@ -127,6 +133,8 @@ class LlmClient(
         modelId: String,
         systemPrompt: String,
         turns: List<ChatTurn>,
+        cancelFlag: AtomicBoolean?,
+        activeCallRef: AtomicReference<Call?>?,
         emit: suspend (LlmStreamEvent) -> Unit,
     ) {
         val messages = buildJsonArray {
@@ -176,32 +184,43 @@ class LlmClient(
             .build()
 
         val thinkParser = InlineThinkSplitter()
-        http.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                throw AppException(502, "LLM_UPSTREAM_ERROR", "大模型接口异常（HTTP ${resp.code}）")
-            }
-            val body = resp.body ?: return
-            BufferedReader(InputStreamReader(body.byteStream(), Charsets.UTF_8)).use { reader ->
-                while (true) {
-                    val line = reader.readLine() ?: break
-                    if (!line.startsWith("data:")) continue
-                    val data = line.removePrefix("data:").trim()
-                    if (data.isEmpty() || data == "[DONE]") continue
-                    val obj = runCatching { WireJson.parseToJsonElement(data).jsonObject }.getOrNull() ?: continue
-                    val delta = obj["choices"]?.jsonArray?.firstOrNull()?.jsonObject?.get("delta")?.jsonObject ?: continue
-                    val reasoning = delta["reasoning_content"]?.jsonPrimitive?.contentOrNull
-                        ?: delta["reasoning"]?.jsonPrimitive?.contentOrNull
-                    if (!reasoning.isNullOrEmpty()) {
-                        emit(LlmStreamEvent.ThinkingDelta(reasoning))
-                    }
-                    val text = delta["content"]?.jsonPrimitive?.contentOrNull
-                    if (!text.isNullOrEmpty()) {
-                        for (ev in thinkParser.feed(text)) emit(ev)
+        val call = http.newCall(req)
+        activeCallRef?.set(call)
+        try {
+            call.execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    throw AppException(502, "LLM_UPSTREAM_ERROR", "大模型接口异常（HTTP ${resp.code}）")
+                }
+                val body = resp.body ?: return
+                BufferedReader(InputStreamReader(body.byteStream(), Charsets.UTF_8)).use { reader ->
+                    while (cancelFlag?.get() != true) {
+                        val line = reader.readLine() ?: break
+                        if (cancelFlag?.get() == true) break
+                        if (!line.startsWith("data:")) continue
+                        val data = line.removePrefix("data:").trim()
+                        if (data.isEmpty() || data == "[DONE]") continue
+                        val obj = runCatching { WireJson.parseToJsonElement(data).jsonObject }.getOrNull() ?: continue
+                        val delta = obj["choices"]?.jsonArray?.firstOrNull()?.jsonObject?.get("delta")?.jsonObject ?: continue
+                        val reasoning = delta["reasoning_content"]?.jsonPrimitive?.contentOrNull
+                            ?: delta["reasoning"]?.jsonPrimitive?.contentOrNull
+                        if (!reasoning.isNullOrEmpty()) {
+                            emit(LlmStreamEvent.ThinkingDelta(reasoning))
+                        }
+                        val text = delta["content"]?.jsonPrimitive?.contentOrNull
+                        if (!text.isNullOrEmpty()) {
+                            for (ev in thinkParser.feed(text)) emit(ev)
+                        }
                     }
                 }
             }
+        } catch (e: IOException) {
+            if (cancelFlag?.get() != true) throw e
+        } finally {
+            activeCallRef?.compareAndSet(call, null)
         }
-        for (ev in thinkParser.flush()) emit(ev)
+        if (cancelFlag?.get() != true) {
+            for (ev in thinkParser.flush()) emit(ev)
+        }
     }
 
     private suspend fun streamAnthropic(
@@ -210,6 +229,8 @@ class LlmClient(
         modelId: String,
         systemPrompt: String,
         turns: List<ChatTurn>,
+        cancelFlag: AtomicBoolean?,
+        activeCallRef: AtomicReference<Call?>?,
         emit: suspend (LlmStreamEvent) -> Unit,
     ) {
         val messages = buildJsonArray {
@@ -257,28 +278,37 @@ class LlmClient(
             .post(payload.toString().toRequestBody(jsonMediaType))
             .build()
 
-        http.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                throw AppException(502, "LLM_UPSTREAM_ERROR", "Anthropic 接口异常（HTTP ${resp.code}）")
-            }
-            val body = resp.body ?: return
-            BufferedReader(InputStreamReader(body.byteStream(), Charsets.UTF_8)).use { reader ->
-                while (true) {
-                    val line = reader.readLine() ?: break
-                    if (!line.startsWith("data:")) continue
-                    val data = line.removePrefix("data:").trim()
-                    if (data.isEmpty()) continue
-                    val obj = runCatching { WireJson.parseToJsonElement(data).jsonObject }.getOrNull() ?: continue
-                    if (obj["type"]?.jsonPrimitive?.contentOrNull != "content_block_delta") continue
-                    val delta = obj["delta"]?.jsonObject ?: continue
-                    when (delta["type"]?.jsonPrimitive?.contentOrNull) {
-                        "thinking_delta" -> delta["thinking"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
-                            ?.let { emit(LlmStreamEvent.ThinkingDelta(it)) }
-                        "text_delta" -> delta["text"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
-                            ?.let { emit(LlmStreamEvent.ContentDelta(it)) }
+        val call = http.newCall(req)
+        activeCallRef?.set(call)
+        try {
+            call.execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    throw AppException(502, "LLM_UPSTREAM_ERROR", "Anthropic 接口异常（HTTP ${resp.code}）")
+                }
+                val body = resp.body ?: return
+                BufferedReader(InputStreamReader(body.byteStream(), Charsets.UTF_8)).use { reader ->
+                    while (cancelFlag?.get() != true) {
+                        val line = reader.readLine() ?: break
+                        if (cancelFlag?.get() == true) break
+                        if (!line.startsWith("data:")) continue
+                        val data = line.removePrefix("data:").trim()
+                        if (data.isEmpty()) continue
+                        val obj = runCatching { WireJson.parseToJsonElement(data).jsonObject }.getOrNull() ?: continue
+                        if (obj["type"]?.jsonPrimitive?.contentOrNull != "content_block_delta") continue
+                        val delta = obj["delta"]?.jsonObject ?: continue
+                        when (delta["type"]?.jsonPrimitive?.contentOrNull) {
+                            "thinking_delta" -> delta["thinking"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
+                                ?.let { emit(LlmStreamEvent.ThinkingDelta(it)) }
+                            "text_delta" -> delta["text"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
+                                ?.let { emit(LlmStreamEvent.ContentDelta(it)) }
+                        }
                     }
                 }
             }
+        } catch (e: IOException) {
+            if (cancelFlag?.get() != true) throw e
+        } finally {
+            activeCallRef?.compareAndSet(call, null)
         }
     }
 
@@ -288,6 +318,8 @@ class LlmClient(
         modelId: String,
         systemPrompt: String,
         turns: List<ChatTurn>,
+        cancelFlag: AtomicBoolean?,
+        activeCallRef: AtomicReference<Call?>?,
         emit: suspend (LlmStreamEvent) -> Unit,
     ) {
         val contents = buildJsonArray {
@@ -325,30 +357,39 @@ class LlmClient(
             .post(payload.toString().toRequestBody(jsonMediaType))
             .build()
 
-        http.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                throw AppException(502, "LLM_UPSTREAM_ERROR", "Gemini 接口异常（HTTP ${resp.code}）")
-            }
-            val body = resp.body ?: return
-            BufferedReader(InputStreamReader(body.byteStream(), Charsets.UTF_8)).use { reader ->
-                while (true) {
-                    val line = reader.readLine() ?: break
-                    if (!line.startsWith("data:")) continue
-                    val data = line.removePrefix("data:").trim()
-                    if (data.isEmpty()) continue
-                    val obj = runCatching { WireJson.parseToJsonElement(data).jsonObject }.getOrNull() ?: continue
-                    val parts = obj["candidates"]?.jsonArray?.firstOrNull()?.jsonObject
-                        ?.get("content")?.jsonObject?.get("parts")?.jsonArray ?: continue
-                    for (p in parts) {
-                        val po = p.jsonObject
-                        val text = po["text"]?.jsonPrimitive?.contentOrNull ?: continue
-                        val isThought = po["thought"]?.jsonPrimitive?.booleanOrNull == true
-                        if (text.isNotEmpty()) {
-                            emit(if (isThought) LlmStreamEvent.ThinkingDelta(text) else LlmStreamEvent.ContentDelta(text))
+        val call = http.newCall(req)
+        activeCallRef?.set(call)
+        try {
+            call.execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    throw AppException(502, "LLM_UPSTREAM_ERROR", "Gemini 接口异常（HTTP ${resp.code}）")
+                }
+                val body = resp.body ?: return
+                BufferedReader(InputStreamReader(body.byteStream(), Charsets.UTF_8)).use { reader ->
+                    while (cancelFlag?.get() != true) {
+                        val line = reader.readLine() ?: break
+                        if (cancelFlag?.get() == true) break
+                        if (!line.startsWith("data:")) continue
+                        val data = line.removePrefix("data:").trim()
+                        if (data.isEmpty()) continue
+                        val obj = runCatching { WireJson.parseToJsonElement(data).jsonObject }.getOrNull() ?: continue
+                        val parts = obj["candidates"]?.jsonArray?.firstOrNull()?.jsonObject
+                            ?.get("content")?.jsonObject?.get("parts")?.jsonArray ?: continue
+                        for (p in parts) {
+                            val po = p.jsonObject
+                            val text = po["text"]?.jsonPrimitive?.contentOrNull ?: continue
+                            val isThought = po["thought"]?.jsonPrimitive?.booleanOrNull == true
+                            if (text.isNotEmpty()) {
+                                emit(if (isThought) LlmStreamEvent.ThinkingDelta(text) else LlmStreamEvent.ContentDelta(text))
+                            }
                         }
                     }
                 }
             }
+        } catch (e: IOException) {
+            if (cancelFlag?.get() != true) throw e
+        } finally {
+            activeCallRef?.compareAndSet(call, null)
         }
     }
 }

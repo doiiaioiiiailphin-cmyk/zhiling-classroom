@@ -783,10 +783,21 @@ def main() -> None:
 
     instance_guard.write_runtime_info(port)
 
+    try:
+        from app.version import APP_VERSION
+    except Exception:
+        APP_VERSION = "0.1.18"
+    index_html_path = dist_dir / "index.html"
+    if index_html_path.is_file():
+        dist_fingerprint = hashlib.sha256(index_html_path.read_bytes()).hexdigest()[:10]
+    else:
+        dist_fingerprint = "dev"
+
     platform_tag = "macos" if sys.platform == "darwin" else "windows"
-    base_url = f"http://127.0.0.1:{port}" if (dist_dir / "index.html").is_file() else "http://localhost:5173"
-    main_url = f"{base_url}/?shell=desktop&platform={platform_tag}"
-    mini_url = f"{base_url}/?mode=mini&shell=desktop&platform={platform_tag}"
+    base_url = f"http://127.0.0.1:{port}" if index_html_path.is_file() else "http://localhost:5173"
+    query_suffix = f"v={APP_VERSION}&b={dist_fingerprint}"
+    main_url = f"{base_url}/?shell=desktop&platform={platform_tag}&{query_suffix}"
+    mini_url = f"{base_url}/?mode=mini&shell=desktop&platform={platform_tag}&{query_suffix}"
 
     try:
         import webview  # type: ignore
@@ -1836,6 +1847,25 @@ def main() -> None:
     else:
         webview_storage = app_home / ("wkwebview" if sys.platform == "darwin" else "webview2")
     webview_storage.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "darwin":
+        import shutil
+
+        marker_path = app_home / ".last_ui_build"
+        cur_marker = f"{APP_VERSION}:{dist_fingerprint}"
+        try:
+            prev_marker = marker_path.read_text(encoding="utf-8").strip() if marker_path.is_file() else ""
+        except Exception:
+            prev_marker = ""
+        if prev_marker != cur_marker:
+            for cache_dir in (
+                Path.home() / "Library" / "Caches" / "com.zhiling.classroom.desktop",
+                Path.home() / "Library" / "WebKit" / "com.zhiling.classroom.desktop" / "WebsiteData" / "NetworkCache",
+            ):
+                shutil.rmtree(cache_dir, ignore_errors=True)
+            try:
+                marker_path.write_text(cur_marker, encoding="utf-8")
+            except Exception:
+                pass
     gui_backend = "cocoa" if sys.platform == "darwin" else "edgechromium"
 
     try:

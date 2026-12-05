@@ -594,42 +594,84 @@ if [ -z "$SRC_APP" ] || [ ! -d "$SRC_APP" ]; then
     exit 1
 fi
 
-# 3. 备份旧版并用 ditto 无损复制新版（保留代码签名与符号链接）
+# 3. 备份旧版并用 ditto 无损复制新版（保留代码签名与符号链接；无写权限时通过授权弹窗兜底）
 rm -rf "$BACKUP_APP" 2>/dev/null || true
 HAD_OLD=0
+NEED_ADMIN=0
 if [ -d "$TARGET_APP" ]; then
     if mv "$TARGET_APP" "$BACKUP_APP" 2>/dev/null; then
         HAD_OLD=1
     else
-        log_msg "ERROR: Cannot move $TARGET_APP (insufficient permission?)"
+        NEED_ADMIN=1
+    fi
+fi
+
+if [ "$NEED_ADMIN" -eq 0 ]; then
+    if ditto "$SRC_APP" "$TARGET_APP" >>"$LOG_PATH" 2>&1; then
+        xattr -dr com.apple.quarantine "$TARGET_APP" >/dev/null 2>&1 || true
+        rm -rf "$BACKUP_APP" 2>/dev/null || true
+        rm -rf "$HOME/Library/Caches/com.zhiling.classroom.desktop" "$HOME/Library/WebKit/com.zhiling.classroom.desktop/WebsiteData/NetworkCache" 2>/dev/null || true
+        cleanup_mount
+        rm -f "$DMG_PATH" 2>/dev/null || true
+        if [ -n "$STAGED_META_PATH" ] && [ -f "$STAGED_META_PATH" ]; then
+            rm -f "$STAGED_META_PATH" 2>/dev/null || true
+        fi
+        register_app_bundle
+        log_msg "Update succeeded. Launching $TARGET_APP"
+        launch_app || true
+        exit 0
+    else
+        log_msg "ERROR: ditto failed, rolling back"
+        rm -rf "$TARGET_APP" 2>/dev/null || true
+        if [ "$HAD_OLD" -eq 1 ] && [ -d "$BACKUP_APP" ]; then
+            mv "$BACKUP_APP" "$TARGET_APP" 2>/dev/null || true
+        fi
+        cleanup_mount
+        register_app_bundle
+        launch_app || true
+        exit 1
+    fi
+else
+    log_msg "INFO: Direct move of $TARGET_APP refused; requesting administrator privileges"
+    ADMIN_SH="$(mktemp /tmp/zhiling-admin-update.XXXXXX.sh)"
+    cat >"$ADMIN_SH" <<ADMIN_EOF
+#!/bin/sh
+set -e
+rm -rf "$BACKUP_APP"
+if [ -d "$TARGET_APP" ]; then
+  mv "$TARGET_APP" "$BACKUP_APP"
+fi
+if ditto "$SRC_APP" "$TARGET_APP"; then
+  xattr -dr com.apple.quarantine "$TARGET_APP" || true
+  rm -rf "$BACKUP_APP"
+else
+  rm -rf "$TARGET_APP" || true
+  if [ -d "$BACKUP_APP" ]; then
+    mv "$BACKUP_APP" "$TARGET_APP" || true
+  fi
+  exit 1
+fi
+ADMIN_EOF
+    chmod 700 "$ADMIN_SH"
+    if osascript -e 'on run argv' -e 'do shell script (quoted form of (item 1 of argv)) with administrator privileges' -e 'end run' "$ADMIN_SH" >>"$LOG_PATH" 2>&1; then
+        rm -f "$ADMIN_SH" 2>/dev/null || true
+        rm -rf "$HOME/Library/Caches/com.zhiling.classroom.desktop" "$HOME/Library/WebKit/com.zhiling.classroom.desktop/WebsiteData/NetworkCache" 2>/dev/null || true
+        cleanup_mount
+        rm -f "$DMG_PATH" 2>/dev/null || true
+        if [ -n "$STAGED_META_PATH" ] && [ -f "$STAGED_META_PATH" ]; then
+            rm -f "$STAGED_META_PATH" 2>/dev/null || true
+        fi
+        register_app_bundle
+        log_msg "Privileged update succeeded. Launching $TARGET_APP"
+        launch_app || true
+        exit 0
+    else
+        rm -f "$ADMIN_SH" 2>/dev/null || true
+        log_msg "ERROR: Privileged replacement failed or cancelled (insufficient permission?)"
         cleanup_mount
         launch_app || true
         exit 1
     fi
-fi
-
-if ditto "$SRC_APP" "$TARGET_APP" >>"$LOG_PATH" 2>&1; then
-    xattr -dr com.apple.quarantine "$TARGET_APP" >/dev/null 2>&1 || true
-    rm -rf "$BACKUP_APP" 2>/dev/null || true
-    cleanup_mount
-    rm -f "$DMG_PATH" 2>/dev/null || true
-    if [ -n "$STAGED_META_PATH" ] && [ -f "$STAGED_META_PATH" ]; then
-        rm -f "$STAGED_META_PATH" 2>/dev/null || true
-    fi
-    register_app_bundle
-    log_msg "Update succeeded. Launching $TARGET_APP"
-    launch_app || true
-    exit 0
-else
-    log_msg "ERROR: ditto failed, rolling back"
-    rm -rf "$TARGET_APP" 2>/dev/null || true
-    if [ "$HAD_OLD" -eq 1 ] && [ -d "$BACKUP_APP" ]; then
-        mv "$BACKUP_APP" "$TARGET_APP" 2>/dev/null || true
-    fi
-    cleanup_mount
-    register_app_bundle
-    launch_app || true
-    exit 1
 fi
 """
 
@@ -637,8 +679,15 @@ fi
 def _resolve_macos_app_bundle(executable: Path) -> Path:
     for parent in executable.resolve().parents:
         if parent.suffix == ".app":
-            if str(parent).startswith("/Volumes/"):
-                return Path("/Applications") / parent.name
+            posix = parent.as_posix()
+            if posix.startswith("/Volumes/") or "/Volumes/" in posix or "/AppTranslocation/" in posix:
+                sys_app = Path("/Applications") / parent.name
+                user_app = Path.home() / "Applications" / parent.name
+                if sys_app.exists() or _can_write_directory(Path("/Applications")):
+                    return sys_app
+                if user_app.exists():
+                    return user_app
+                return sys_app
             return parent
     return Path("/Applications/ZhilingClassroom.app")
 

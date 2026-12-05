@@ -10,6 +10,7 @@ import com.zhiling.classroom.model.DesktopHotkeys
 import com.zhiling.classroom.model.FeatureModelBinding
 import com.zhiling.classroom.model.FeatureRouting
 import com.zhiling.classroom.model.LLMProviderConfig
+import com.zhiling.classroom.model.QaSandboxSettings
 import com.zhiling.classroom.model.WireJson
 import com.zhiling.classroom.model.nowIsoUtc
 import kotlinx.serialization.encodeToString
@@ -125,6 +126,7 @@ class SettingsManager(
             featureRouting = cleanRouting,
             selectedAsrProviderId = selectedAsr,
             asrProviders = asr,
+            qaSandbox = current.qaSandbox,
         )
     }
 
@@ -266,6 +268,7 @@ class SettingsManager(
                 enableVadAutoPause = false,
                 autoSaveSession = true,
                 defaultExportFormat = "markdown",
+                qaSandbox = QaSandboxSettings(),
             )
         }
     }

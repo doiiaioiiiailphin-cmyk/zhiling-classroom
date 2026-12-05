@@ -389,6 +389,60 @@ def _hide_standard_window_buttons(ns_win) -> None:
         pass
 
 
+def _purge_macos_http_caches(wk_views: list[object]) -> bool:
+    """清理 NSURLCache 与 WKWebView HTTP 磁盘/内存缓存，保留 LocalStorage / IndexedDB / Cookie。"""
+    purged = False
+    try:
+        import Foundation  # type: ignore
+
+        cache = Foundation.NSURLCache.sharedURLCache()
+        if cache is not None:
+            cache.removeAllCachedResponses()
+            purged = True
+    except Exception:
+        pass
+    try:
+        import Foundation  # type: ignore
+        import WebKit  # type: ignore
+
+        cache_types = set()
+        for attr in (
+            "WKWebsiteDataTypeDiskCache",
+            "WKWebsiteDataTypeMemoryCache",
+            "WKWebsiteDataTypeFetchCache",
+        ):
+            val = getattr(WebKit, attr, None)
+            if val is not None:
+                cache_types.add(val)
+        if not cache_types:
+            return purged
+        ns_types = Foundation.NSSet.setWithArray_(list(cache_types))
+        epoch = Foundation.NSDate.dateWithTimeIntervalSince1970_(0)
+        stores = []
+        default_store = WebKit.WKWebsiteDataStore.defaultDataStore()
+        if default_store is not None:
+            stores.append(default_store)
+        for wv in wk_views:
+            try:
+                cfg = wv.configuration()
+                ds = cfg.websiteDataStore() if cfg is not None else None
+                if ds is not None and ds not in stores:
+                    stores.append(ds)
+            except Exception:
+                pass
+        for store in stores:
+            try:
+                store.removeDataOfTypes_modifiedSince_completionHandler_(
+                    ns_types, epoch, lambda: None
+                )
+                purged = True
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return purged
+
+
 _RESTORE_OBSERVER_CLS = None
 
 
@@ -555,6 +609,9 @@ def configure_macos_window(
                 wk_perm_ok = True
             if _install_wkwebview_crash_recovery(wv):
                 wk_recovery_ok = True
+
+        if is_main:
+            diag["httpCachePurged"] = _purge_macos_http_caches(wk_views)
 
         if on_restored is not None or on_fullscreen_change is not None:
             diag["restoreObserver"] = _install_window_lifecycle_observer(

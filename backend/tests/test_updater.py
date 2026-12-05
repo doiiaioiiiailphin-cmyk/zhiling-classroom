@@ -592,6 +592,40 @@ class CnbAutoUpdaterTests(unittest.TestCase):
             "rehype-katex must share the deduplicated top-level katex version (no nested duplicate)",
         )
 
+    def test_macos_translocation_cache_purge_and_spa_no_store_headers(self):
+        from fastapi.testclient import TestClient
+        from backend.app.main import create_app
+        from backend.app.services.updater import _resolve_macos_app_bundle
+
+        translocated = Path(
+            "/private/var/folders/xx/yy/T/AppTranslocation/12345678-ABCD/d/ZhilingClassroom.app/Contents/MacOS/ZhilingClassroom"
+        )
+        resolved = _resolve_macos_app_bundle(translocated)
+        self.assertNotIn("AppTranslocation", str(resolved))
+        self.assertEqual(resolved.name, "ZhilingClassroom.app")
+
+        sh = build_macos_update_script(
+            old_pid=4321,
+            dmg_path=Path("/tmp/app.dmg"),
+            target_app=Path("/Applications/ZhilingClassroom.app"),
+            log_path=Path("/tmp/updater.log"),
+        )
+        self.assertIn("Library/Caches/com.zhiling.classroom.desktop", sh)
+        self.assertIn("Library/WebKit/com.zhiling.classroom.desktop/WebsiteData/NetworkCache", sh)
+        self.assertIn('open "$TARGET_APP"', sh)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dist = root / "dist"
+            dist.mkdir(parents=True)
+            (dist / "index.html").write_text("<!doctype html><div id='root'>v2</div>", encoding="utf-8")
+            with TestClient(create_app(root / "data", dist_dir=dist, serve_dist=True), base_url="http://localhost") as client:
+                r = client.get("/")
+                self.assertEqual(r.status_code, 200)
+                self.assertIn("no-store", r.headers.get("cache-control", ""))
+                self.assertIsNone(r.headers.get("etag"))
+                self.assertEqual(r.headers.get("expires"), "0")
+
 
 if __name__ == "__main__":
     unittest.main()
