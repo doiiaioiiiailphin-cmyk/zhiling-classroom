@@ -12,9 +12,8 @@ import {
   Link2,
   Loader2,
   RefreshCw,
-  ShieldCheck,
   SlidersHorizontal,
-  Terminal,
+  Sparkles,
   Workflow,
 } from 'lucide-react';
 import {
@@ -45,7 +44,7 @@ import { Select } from '../ui/Select';
 import { Switch } from '../ui/Switch';
 import { ProviderGridModal } from './ProviderGridModal';
 
-type SettingsTabKey = 'llm' | 'routing' | 'asr' | 'general';
+type SettingsTabKey = 'llm' | 'routing' | 'asr' | 'advanced' | 'general';
 
 const SETTINGS_TABS: Array<{
   key: SettingsTabKey;
@@ -55,6 +54,7 @@ const SETTINGS_TABS: Array<{
   { key: 'llm', label: '模型供应商', icon: Cpu },
   { key: 'routing', label: '功能模型分配', icon: Workflow },
   { key: 'asr', label: '语音转写服务', icon: AudioLines },
+  { key: 'advanced', label: 'AI 进阶功能', icon: Sparkles },
   { key: 'general', label: '音频与常规', icon: SlidersHorizontal },
 ];
 
@@ -272,152 +272,165 @@ export const SettingsModal: React.FC = () => {
     dockerImage: 'python:3.12-slim',
   };
 
-  const renderQaSandboxCard = (compact = false) => (
-    <div
-      className={
-        compact
-          ? 'rounded-2xl border border-[#EAEDF1] bg-white shadow-[0_1px_2px_rgba(31,35,41,0.03)] p-4 space-y-3.5'
-          : 'rounded-xl border border-[#DEE0E3] bg-[#F8F9FA] p-4 space-y-3.5'
-      }
-    >
-      <div className="flex items-start justify-between gap-3 flex-wrap">
-        <div className="space-y-1 min-w-0">
-          <div className="flex items-center gap-2 flex-wrap">
-            <Terminal className="w-4 h-4 text-[#1456F0] shrink-0" />
-            <span className="text-[15px] font-semibold text-[#1F2329]">
-              AI 进阶功能（沙盒与内联生成式界面）
-            </span>
-            {(qaSandboxCfg.enabled || qaSandboxDownloading) && (
-              <span
-                className={`px-2 py-0.5 rounded-md text-[13px] font-medium inline-flex items-center gap-1 ${
-                  qaSandboxStatus?.ready
-                    ? 'bg-[#EBF9F1] text-[#008744] border border-[#B7EBCD]'
-                    : 'bg-[#FFF3E8] text-[#D95B00] border border-[#FFD9BA]'
-                }`}
-              >
-                <ShieldCheck className="w-3.5 h-3.5" />
-                <span>{qaSandboxStatus?.ready ? '已就绪' : '待配置'}</span>
+  const renderAdvancedFeaturesSection = (compact = false) => {
+    const rowPad = compact ? 'p-4' : 'py-5 first:pt-0 last:pb-0';
+    const wrapperCls = compact
+      ? 'rounded-2xl border border-[#EAEDF1] bg-white shadow-[0_1px_2px_rgba(31,35,41,0.03)] divide-y divide-[#F0F2F5] overflow-hidden'
+      : 'divide-y divide-[#ECEEF2]';
+
+    return (
+      <div className={wrapperCls}>
+        {/* 主开关 */}
+        <div className={`${rowPad} flex items-start justify-between gap-4`}>
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <span className="text-[15px] font-semibold text-[#1F2329]">
+                启用 AI 进阶功能
               </span>
-            )}
-          </div>
-          <p className="text-[14px] text-[#646A73] leading-relaxed">
-            开启多步代码/文档沙盒与内联交互图例；关闭后仅保留常规问答、文本复制与 HTML 代码框预览。
-          </p>
-        </div>
-
-        <Switch
-          checked={qaSandboxCfg.enabled}
-          ariaLabel="启用 AI 进阶功能"
-          onChange={(checked) =>
-            void updateSettings((prev) => ({
-              ...prev,
-              qaSandbox: { ...(prev.qaSandbox ?? qaSandboxCfg), enabled: checked },
-            }))
-          }
-        />
-      </div>
-
-      {(qaSandboxCfg.enabled || qaSandboxDownloading) &&
-        (!qaSandboxStatus?.managedAddonInstalled || qaSandboxDownloading) && (
-        <div className="rounded-lg border border-[#DCE4F7] bg-white px-3 py-2.5 flex items-center justify-between gap-3 flex-wrap">
-          <div className="text-[14px] text-[#4E5969] min-w-0">
-            {qaSandboxDownloading
-              ? `正在安装便携文档运行套件（${qaSandboxDownloadProgress?.percent ?? 10}%）...`
-              : '按需安装便携 Python 文档与绘图套件（PPTX / DOCX / XLSX / 图表）'}
-          </div>
-          <button
-            type="button"
-            disabled={qaSandboxDownloading}
-            onClick={() => void installQaSandboxRuntime()}
-            className="h-8 px-3 rounded-lg bg-[#1456F0] hover:bg-[#3370FF] text-white text-[14px] font-medium inline-flex items-center gap-1.5 disabled:opacity-60 cursor-pointer shrink-0"
-          >
-            {qaSandboxDownloading ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-            ) : (
-              <Download className="w-3.5 h-3.5" />
-            )}
-            <span>{qaSandboxDownloading ? '安装中...' : '一键安装套件'}</span>
-          </button>
-        </div>
-      )}
-
-      {qaSandboxCfg.enabled && (
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-0.5">
-          <div className="space-y-1">
-            <label className="block text-[13px] font-medium text-[#4E5969]">
-              执行环境策略
-            </label>
-            <Select
-              value={qaSandboxCfg.runtimeMode}
-              options={[
-                { value: 'auto', label: '自动选择（优先本地加固沙盒）' },
-                { value: 'local', label: '本地 OS 加固沙盒（免 Docker）' },
-                {
-                  value: 'docker',
-                  label: qaSandboxStatus?.dockerAvailable
-                    ? 'Docker 容器强隔离（已检测到 Docker）'
-                    : 'Docker 容器强隔离（需本机启动 Docker）',
-                },
-              ]}
-              onChange={(val) =>
-                void updateSettings((prev) => ({
-                  ...prev,
-                  qaSandbox: {
-                    ...(prev.qaSandbox ?? qaSandboxCfg),
-                    runtimeMode: val as 'auto' | 'local' | 'docker',
-                  },
-                }))
-              }
-            />
-          </div>
-
-          <div className="space-y-1">
-            <label className="block text-[13px] font-medium text-[#4E5969]">
-              单次问答最大工作流步数
-            </label>
-            <Select
-              value={String(qaSandboxCfg.maxSteps)}
-              options={[
-                { value: '8', label: '8 步（快速轻量）' },
-                { value: '16', label: '16 步（推荐，适合编辑 PPT/文档）' },
-                { value: '24', label: '24 步（超长复杂任务）' },
-              ]}
-              onChange={(val) =>
-                void updateSettings((prev) => ({
-                  ...prev,
-                  qaSandbox: {
-                    ...(prev.qaSandbox ?? qaSandboxCfg),
-                    maxSteps: Number(val) || 16,
-                  },
-                }))
-              }
-            />
-          </div>
-
-          <div className="sm:col-span-2 flex items-center justify-between gap-3 rounded-lg border border-[#ECEEF2] bg-white px-3 py-2.5">
-            <div className="min-w-0">
-              <div className="text-[14px] font-medium text-[#1F2329]">
-                允许沙盒访问外网
-              </div>
-              <div className="text-[12px] text-[#646A73]">
-                默认强烈建议关闭，以防课堂内容或本地数据通过脚本外传
-              </div>
+              {(qaSandboxCfg.enabled || qaSandboxDownloading) && (
+                <span
+                  className={`px-2 py-0.5 rounded-md text-[13px] font-medium ${
+                    qaSandboxStatus?.ready
+                      ? 'bg-[#EBF9F1] text-[#008744]'
+                      : 'bg-[#FFF3E8] text-[#D95B00]'
+                  }`}
+                >
+                  {qaSandboxStatus?.ready ? '已就绪' : '待配置'}
+                </span>
+              )}
             </div>
+            <p className="text-[14px] text-[#646A73] leading-relaxed">
+              开启代码/文档沙盒、逻辑图表与内联交互界面；关闭后仍保留常规问答、文本复制与 HTML 代码预览。
+            </p>
+          </div>
+          <div className="shrink-0 pt-0.5">
             <Switch
-              checked={qaSandboxCfg.allowNetwork}
-              ariaLabel="允许沙盒访问外网"
+              checked={qaSandboxCfg.enabled}
+              ariaLabel="启用 AI 进阶功能"
               onChange={(checked) =>
                 void updateSettings((prev) => ({
                   ...prev,
-                  qaSandbox: { ...(prev.qaSandbox ?? qaSandboxCfg), allowNetwork: checked },
+                  qaSandbox: { ...(prev.qaSandbox ?? qaSandboxCfg), enabled: checked },
                 }))
               }
             />
           </div>
         </div>
-      )}
-    </div>
-  );
+
+        {/* 可选便携运行套件下载行 */}
+        {(qaSandboxCfg.enabled || qaSandboxDownloading) &&
+          (!qaSandboxStatus?.managedAddonInstalled || qaSandboxDownloading) && (
+          <div className={`${rowPad} flex items-center justify-between gap-4 flex-wrap`}>
+            <div className="min-w-0 flex-1 space-y-0.5">
+              <div className="text-[15px] font-medium text-[#1F2329]">
+                便携文档与绘图套件
+              </div>
+              <div className="text-[14px] text-[#646A73]">
+                {qaSandboxDownloading
+                  ? `正在安装便携文档运行套件（${qaSandboxDownloadProgress?.percent ?? 10}%）...`
+                  : '按需安装本地 Python 运行环境（支持 PPTX / DOCX / XLSX 与图表导出）'}
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={qaSandboxDownloading}
+              onClick={() => void installQaSandboxRuntime()}
+              className="h-9 px-3.5 rounded-lg bg-[#1456F0] hover:bg-[#3370FF] text-white text-[14px] font-medium inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-60 transition-colors cursor-pointer shrink-0"
+            >
+              {qaSandboxDownloading ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Download className="w-4 h-4" />
+              )}
+              <span>{qaSandboxDownloading ? '安装中...' : '一键安装套件'}</span>
+            </button>
+          </div>
+        )}
+
+        {/* 执行策略与步数上限 */}
+        {qaSandboxCfg.enabled && (
+          <div className={`${rowPad} grid grid-cols-1 sm:grid-cols-2 gap-4`}>
+            <div className="space-y-2">
+              <label className="block text-[15px] font-medium text-[#1F2329]">
+                执行环境策略
+              </label>
+              <Select
+                value={qaSandboxCfg.runtimeMode}
+                options={[
+                  { value: 'auto', label: '自动选择（优先本地加固沙盒）' },
+                  { value: 'local', label: '本地 OS 加固沙盒（免 Docker）' },
+                  {
+                    value: 'docker',
+                    label: qaSandboxStatus?.dockerAvailable
+                      ? 'Docker 容器强隔离（已检测到 Docker）'
+                      : 'Docker 容器强隔离（需本机启动 Docker）',
+                  },
+                ]}
+                onChange={(val) =>
+                  void updateSettings((prev) => ({
+                    ...prev,
+                    qaSandbox: {
+                      ...(prev.qaSandbox ?? qaSandboxCfg),
+                      runtimeMode: val as 'auto' | 'local' | 'docker',
+                    },
+                  }))
+                }
+              />
+            </div>
+
+            <div className="space-y-2">
+              <label className="block text-[15px] font-medium text-[#1F2329]">
+                单次问答最大工作流步数
+              </label>
+              <Select
+                value={String(qaSandboxCfg.maxSteps)}
+                options={[
+                  { value: '8', label: '8 步（快速轻量）' },
+                  { value: '16', label: '16 步（推荐，适合编辑 PPT/文档）' },
+                  { value: '24', label: '24 步（超长复杂任务）' },
+                ]}
+                onChange={(val) =>
+                  void updateSettings((prev) => ({
+                    ...prev,
+                    qaSandbox: {
+                      ...(prev.qaSandbox ?? qaSandboxCfg),
+                      maxSteps: Number(val) || 16,
+                    },
+                  }))
+                }
+              />
+            </div>
+          </div>
+        )}
+
+        {/* 外网访问开关 */}
+        {qaSandboxCfg.enabled && (
+          <div className={`${rowPad} flex items-start justify-between gap-4`}>
+            <div className="min-w-0 flex-1 space-y-0.5">
+              <div className="text-[15px] font-medium text-[#1F2329]">
+                允许沙盒访问外网
+              </div>
+              <div className="text-[14px] text-[#646A73]">
+                默认建议关闭，防止课堂内容或本地数据通过脚本外传
+              </div>
+            </div>
+            <div className="shrink-0 pt-0.5">
+              <Switch
+                checked={qaSandboxCfg.allowNetwork}
+                ariaLabel="允许沙盒访问外网"
+                onChange={(checked) =>
+                  void updateSettings((prev) => ({
+                    ...prev,
+                    qaSandbox: { ...(prev.qaSandbox ?? qaSandboxCfg), allowNetwork: checked },
+                  }))
+                }
+              />
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  };
 
   const openMobileSection = (section: SettingsTabKey) => {
     triggerHaptic('selection');
@@ -1104,6 +1117,10 @@ export const SettingsModal: React.FC = () => {
       );
     }
 
+    if (section === 'advanced') {
+      return renderAdvancedFeaturesSection(true);
+    }
+
     // section === 'general'
     return (
       <div className="space-y-4">
@@ -1289,12 +1306,6 @@ export const SettingsModal: React.FC = () => {
               />
             </div>
           </div>
-        </section>
-
-        {/* AI 进阶功能 */}
-        <section className="space-y-2">
-          <h3 className="text-[14px] font-medium text-[#646A73] px-1">AI 进阶功能</h3>
-          {renderQaSandboxCard(true)}
         </section>
 
         {/* 分组 3：录音与存储开关 */}
@@ -1552,6 +1563,29 @@ export const SettingsModal: React.FC = () => {
                             </div>
                             <div className="text-[14px] text-[#646A73] truncate mt-0.5">
                               {asrSummarySubtitle}
+                            </div>
+                          </div>
+                          <ChevronRight className="w-5 h-5 text-[#A6ABB3] shrink-0" />
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => openMobileSection('advanced')}
+                          className="w-full min-h-[68px] px-4 py-3.5 flex items-center gap-3.5 text-left active:bg-[#F5F6F7] transition-colors cursor-pointer"
+                        >
+                          <div className="w-10 h-10 rounded-xl bg-[#F0F5FF] text-[#1456F0] flex items-center justify-center shrink-0">
+                            <Sparkles className="w-5 h-5" strokeWidth={1.9} />
+                          </div>
+                          <div className="flex-1 min-w-0">
+                            <div className="text-[16px] font-medium text-[#1F2329]">
+                              AI 进阶功能
+                            </div>
+                            <div className="text-[14px] text-[#646A73] truncate mt-0.5">
+                              {qaSandboxCfg.enabled
+                                ? qaSandboxStatus?.ready
+                                  ? '已开启 · 运行环境就绪'
+                                  : '已开启 · 可按需安装套件'
+                                : '已关闭 · 仅保留常规问答'}
                             </div>
                           </div>
                           <ChevronRight className="w-5 h-5 text-[#A6ABB3] shrink-0" />
@@ -2303,7 +2337,10 @@ export const SettingsModal: React.FC = () => {
                 </div>
               )}
 
-              {/* ==================== Tab 4: 音频输入与常规选项 ==================== */}
+              {/* ==================== Tab 4: AI 进阶功能 ==================== */}
+              {activeTab === 'advanced' && renderAdvancedFeaturesSection(false)}
+
+              {/* ==================== Tab 5: 音频输入与常规选项 ==================== */}
               {activeTab === 'general' && (
                 <div className="space-y-5">
                   <div className="space-y-2">
@@ -2610,9 +2647,6 @@ export const SettingsModal: React.FC = () => {
                       />
                     </div>
                   </div>
-
-                  {/* 问答沙盒与长工作流引擎 */}
-                  {renderQaSandboxCard(false)}
 
                   {/* 关于知聆课堂与 CNB 自动更新 */}
                   <div className="rounded-[12px] border border-[#E5E6EB] bg-[#F7F8FA] p-4 space-y-3">

@@ -246,7 +246,7 @@ interface AppStoreState {
   activeView: 'home' | 'classroom';
   currentFolderId: string | null;
   settingsOpen: boolean;
-  settingsDefaultTab: 'llm' | 'routing' | 'asr' | 'general' | null;
+  settingsDefaultTab: 'llm' | 'routing' | 'asr' | 'advanced' | 'general' | null;
   previewFloatingOverlayOpen: boolean;
   notice: AppNotice | null;
 
@@ -323,7 +323,7 @@ interface AppStoreState {
 
   // Actions
   initialize: () => Promise<void>;
-  setSettingsOpen: (open: boolean, tab?: 'llm' | 'routing' | 'asr' | 'general') => void;
+  setSettingsOpen: (open: boolean, tab?: 'llm' | 'routing' | 'asr' | 'advanced' | 'general') => void;
   setCurrentFolderId: (folderId: string | null) => void;
   showNotice: (kind: 'info' | 'error', message: string) => void;
   clearNotice: () => void;

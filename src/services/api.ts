@@ -897,8 +897,8 @@ export const api = {
   checkAppUpdates(force = false): Promise<UpdateCheckResult> {
     if (IS_MOCK_MODE) {
       return Promise.resolve({
-        currentVersion: '0.1.15',
-        latestVersion: '0.1.15',
+        currentVersion: '0.1.16',
+        latestVersion: '0.1.16',
         hasUpdate: false,
         releaseTitle: '',
         releaseNotes: '',

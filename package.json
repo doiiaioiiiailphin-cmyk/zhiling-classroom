@@ -1,7 +1,7 @@
 {
   "name": "zhiling-class-ai",
   "private": true,
-  "version": "0.1.15",
+  "version": "0.1.16",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -19,6 +19,7 @@
     "dompurify": "^3.5.1",
     "katex": "^0.16.47",
     "lucide-react": "^0.544.0",
+    "mermaid": "^12.4.1",
     "prism-react-renderer": "^2.4.1",
     "react": "^19.1.1",
     "react-dom": "^19.1.1",

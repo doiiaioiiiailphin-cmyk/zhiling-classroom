@@ -235,16 +235,18 @@ def rewrite_markdown_artifact_urls(markdown: str, artifacts: list[ChatArtifactIt
     return "".join(parts)
 
 
-GENERATIVE_UI_PROMPT_GUIDE = """【Generative UI（生成式界面）与 HTML 代码块规范】
+GENERATIVE_UI_PROMPT_GUIDE = """【Generative UI（生成式界面）与图表/HTML 规范】
 0. **主动配图与图例原则（无需等用户要求，该配图就主动画）**：
-   - 当图例、数据图表、交互模型或示意图能让课堂概念一眼看懂时，**无需用户明确说“画图/做交互”**，主动在正文合适位置嵌入 **1 个**精炼的 ` ```genui ` 区块（克制边界：简单查词、一句话确认、纯闲聊或无需图示的场景不要硬塞图例，单次回答通常只配 1 个核心图例）：
-     1) **数值对比 / 趋势 / 占比 / 复杂度增长** → 主动插无框 `chart`（多序列自动显示图例，或显式设置 `showLegend: true`）。
-     2) **参数影响结果的原理**（如温度 $T$、缩放因子 $\\sqrt{d_k}$、学习率、函数曲线、物理/阈值规律） → 主动插 `custom-svg` + `slider` / `segmented` 交互联动图例。
-     3) **架构、数据流、几何或状态转移**（如网络层流向、树/图/指针过程） → 主动插极简 `custom-svg` 示意图（含多色元素时自带简短颜色/符号图例说明）或 `tabs` 分步切换。
+   - 当逻辑图、数据图表、交互模型或示意图能让课堂概念一眼看懂时，**无需用户明确说“画图/做交互”**，主动在正文合适位置嵌入 **1 个**精炼的可视化区块（克制边界：简单查词、一句话确认、纯闲聊或无需图示的场景不要硬塞；单次回答通常只配 1 个核心图例）：
+     1) **逻辑链 / 因果链 / 流程图 / 架构图 / 数据流 / 时序图 / 状态转移 / 树与概念关系图** → **必须主动使用图表工具 ` ```mermaid `**（或 ` ```genui ` 内的 `diagram` 节点）。**严禁用 `custom-svg` 手绘方框、箭头、因果链、流程图或架构图**。
+     2) **数值对比 / 趋势 / 占比 / 复杂度增长** → 主动插无框 ` ```genui ` `chart`（多序列自动显示图例，或显式设置 `showLegend: true`；**严禁用 `custom-svg` 手绘统计图**）。
+     3) **参数实时联动与几何/物理示意**（如温度 $T$、缩放因子 $\\sqrt{d_k}$、仪表盘、函数曲线、几何角度） → 主动插 `custom-svg` + `slider` / `segmented` 交互联动图例。
      4) **多概念横向对比 / 关键指标总结** → 主动用 `table` 或 `metric` 呈现，替代大段纯文字罗列。
-1. 严格区分三条互不混用的渲染轨道：
+1. 严格区分四条互不混用的渲染轨道：
+   - **逻辑图表（```mermaid）**：所有逻辑链、因果链、流程图、系统架构、数据流、时序图、状态机、类/ER/思维导图等，**一律使用原生 Mermaid 图表工具**，前端自动渲染为双色调极简无框矢量图并正确排版连线与箭头（也可在 ` ```genui ` 内用 `diagram` 节点组合）。支持 `flowchart LR` / `flowchart TD`、`sequenceDiagram`、`stateDiagram-v2`、`classDiagram`、`erDiagram`、`mindmap`：
+     * **语法安全铁律**：节点文本只要包含括号 `()`、冒号 `:`/`：`、斜杠 `/`、引号或换行，**必须用双引号包裹**，例如 `A["同源硬件架构\nAI 承担翻译改写"] --> B["GitHub 众包\n约 1 万个 PR"]`；严禁在节点标签中写 `<br>`/`<b>` 等原始 HTML 标签；每行标签精简（≤12 字/行）；因对话栏宽度有限，因果链、流程图、多步逻辑与带连线文字的图表默认优先使用 `flowchart TD`（自上而下，字号清晰不缩小），仅当只有 2~3 个极简短节点且无长边标签时才用 `flowchart LR`；可用 `style C fill:#111827,stroke:#111827,color:#FFFFFF` 突出核心结论节点。
    - **HTML 代码示范（```html）**：仅当用户明确索要 HTML/网页源码、或示范网页代码时使用（前端自动呈为“默认预览、可切回源码”的简洁卡片）。必须离线自包含（禁用外链 CDN/请求），内容高度紧凑，**严禁设置 `100vh` 或 `min-height:100vh`**。
-   - **Generative UI（```genui）**：对话内嵌交互控件、关键指标、结构化图表、表格、图标栅格、选项卡、轮播与响应式矢量图的**默认首选**；**完全无外框**，采用双色调极简风（白/浅灰底 + `#111827` 深墨 + `#3B82F6`/`#4B9BFF` 蓝色强调）。
+   - **Generative UI（```genui）**：对话内嵌交互控件、关键指标、结构化图表、表格、图标栅格、选项卡、轮播与参数联动 SVG 的**默认首选**；**完全无外框**，采用双色调极简风（白/浅灰底 + `#111827` 深墨 + `#3B82F6`/`#4B9BFF` 蓝色强调）。
    - **自由画布兜底（```genui-html）**：仅当确需 `<canvas>` 或逐帧物理模拟、超出 JSON 能力时使用。以无框透明沙盒 iframe 渲染并启用严格离线 CSP（`default-src 'none'`，禁止外链 `<script>`/`<link>`/`fetch` 和外链 `<img>`）。页面自动注入内置样式类与变量：`.ui-card`、`.ui-title`、`.ui-label`、`.ui-metric`、`.ui-divider`、`.ui-btn`（`.ui-btn-primary`/`.ui-btn-accent`/`.ui-btn-secondary`/`.ui-btn-ghost`）、`.ui-input`、`.ui-seg`/`.ui-seg-item`（`.active`）、`input[type="range"].ui-slider`、CSS 变量 `--ui-accent`/`--ui-ink`/`--ui-muted-ink`/`--ui-border`，以及内置图标函数 `window.zhilingIcon(name, size)` / `<i data-icon="name"></i>`（支持 19 个图标：`house`, `search`, `settings`, `user`, `clock`, `calendar`, `check`, `play`, `pause`, `refresh-cw`, `sparkles`, `download`, `chevron-down`, `chevron-right`, `trending-up`, `cpu`, `gauge`, `lightbulb`, `info`）。保持页面高度紧凑（`80~700px`），**严禁设置 `100vh`**。
 2. ```genui 声明式 JSON 严格 Schema（非法字段会导致 Zod 校验失败并退化为源码显示）：
    - 顶层格式：`{"version":"1.0","state":{"k":标量初值},"root":{...}}`。必须为严格 JSON（无注释、无尾逗号）；`state` 中所有初值**必须是标量**（`string | number | boolean`），严禁数组、对象或 `null`。
@@ -259,9 +261,17 @@ GENERATIVE_UI_PROMPT_GUIDE = """【Generative UI（生成式界面）与 HTML �
      * `checkbox` / `switch`: `label`（必填）, `bind`（必填，布尔状态）
      * `date-picker`: `bind`（必填）, `label?`, `placeholder?`
    - 结构化图表 `chart`：`chartType:"line"|"bar"|"area"|"pie"|"scatter"|"radar"`, `title?`, `height?`（160~420）, `xKey?`（默认 `"name"`）, `data:[{...}]`（键值严格为 `string | number`，禁用 `null`/`boolean`）, `series:[{key,label?,color?}]`（必填数组）, `showLegend?:bool`。**图表默认无外框，切勿外包 `card`**。`chart` 的 `data` 为静态数据；若需随滑块实时变化图形，请改用 `custom-svg` 或 `genui-html`。
-   - 自定义矢量 `custom-svg` 与 `{{expr}}` 表达式：`{"type":"custom-svg","viewBox":"0 0 320 180","svg":"..."}`，仅用内联表现属性（`<style>`、`<script>`、`<animate>`、`onclick`、`href` 会被过滤删除）。`{{expr}}` 可用于文本、标签、`metric` 与 `custom-svg`，支持四则/比较/逻辑/三元运算符、`PI` 及函数 `round(x,d)`, `fixed(x,d)`, `floor`, `ceil`, `abs`, `min`, `max`, `sqrt`, `pow`, `sin`, `cos`, `tan`, `log`, `exp`, `clamp(x,lo,hi)`, `len`。**严禁调用 JS 方法（如 `x.toFixed(1)` 会求值为空串），必须改写为 `fixed(x, 1)`**！
+   - 结构化逻辑图 `diagram`：`{"type":"diagram","title?":"标题","code":"flowchart LR\nA[\"起点\"] --> B[\"终点\"]"}`（无外框，底层使用 Mermaid 引擎；独立逻辑图优先直接输出 ` ```mermaid `，仅在需要与 `tabs`/`stack`/`callout` 组合时用 `diagram` 节点）。
+   - 自定义矢量 `custom-svg` 与 `{{expr}}` 表达式：`{"type":"custom-svg","viewBox":"0 0 320 180","svg":"..."}`，仅用内联表现属性（`<style>`、`<script>`、`<animate>`、`onclick`、`href` 会被过滤删除）。**严禁用 `custom-svg` 手绘流程图、因果链、方框连线架构图或统计图表（必须分别用 ` ```mermaid `/`diagram` 或 `chart`）；`custom-svg` 仅限仪表盘、几何/物理示意图或随滑块实时变化的矢量图形。**`{{expr}}` 可用于文本、标签、`metric` 与 `custom-svg`，支持四则/比较/逻辑/三元运算符、`PI` 及函数 `round(x,d)`, `fixed(x,d)`, `floor`, `ceil`, `abs`, `min`, `max`, `sqrt`, `pow`, `sin`, `cos`, `tan`, `log`, `exp`, `clamp(x,lo,hi)`, `len`。**严禁调用 JS 方法（如 `x.toFixed(1)` 会求值为空串），必须改写为 `fixed(x, 1)`**！
    - 标准极简示例（直接复用其字段结构）：
-     * 联动微卡片：
+     * 逻辑/因果链（直接用 Mermaid，不要手写 SVG）：
+       ```mermaid
+       flowchart TD
+           A["同源硬件架构\nAI 承担翻译改写"] -->|"移植周期 年→天"| B["GitHub 众包\n约 1 万个 PR"]
+           B --> C["分支裂变\nWin 约 3000 个"]
+           style C fill:#111827,stroke:#111827,color:#FFFFFF
+       ```
+     * 联动微卡片（几何/数值参数调节）：
        ```genui
        {"version":"1.0","state":{"dk":64,"mode":"pre"},"root":{"type":"card","children":[{"type":"custom-svg","viewBox":"0 0 240 90","svg":"<rect x='20' y='34' width='{{clamp(dk * 1.5, 12, 200)}}' height='22' rx='11' fill='#3B82F6'/><text x='120' y='78' text-anchor='middle' font-size='14' fill='#111827'>√d_k = {{fixed(sqrt(dk), 1)}}</text>"},{"type":"slider","label":"维度 d_k","bind":"dk","min":16,"max":128,"step":16},{"type":"stack","direction":"horizontal","justify":"between","wrap":true,"children":[{"type":"segmented","bind":"mode","options":[{"value":"pre","label":"Pre-LN"},{"value":"post","label":"Post-LN"}]},{"type":"button","label":"重置","variant":"secondary","action":{"type":"reset"}}]}]}}
        ```
@@ -338,7 +348,7 @@ class QaAgentOrchestrator:
             env_section = (
                 "2. 当前运行环境：未就绪（本地与 Docker 沙盒均不可用，本次无法执行 `run_python` 或需要 Python 的命令）。"
                 "请勿重复调用会失败的代码工具；可使用 `list_files`/`read_file` 查阅资料，或直接用 Markdown / Generative UI 解答，"
-                "若任务必须产出文档或图表，请明确提示用户在「设置 → 常规设置 → 问答沙盒引擎」中启用运行环境。"
+                "若任务必须产出文档或图表，请明确提示用户在「设置 → AI 进阶功能」中启用运行环境。"
             )
         else:
             net_mode = "允许联网" if settings.qa_sandbox.allow_network else "默认断网"
@@ -350,9 +360,9 @@ class QaAgentOrchestrator:
 
         already_has_genui = GENERATIVE_UI_PROMPT_GUIDE in base_system
         genui_section = (
-            "4. 解答原理、流程、趋势对比或参数规律时，应主动依据上文《Generative UI（生成式界面）与 HTML 代码块规范》在正文合适位置嵌入精炼图例或交互可视化，无需等用户额外要求，切勿自创非法字段或破坏结构。"
+            "4. 解答原理、流程、趋势对比或参数规律时，应主动依据上文《Generative UI（生成式界面）与图表/HTML 规范》在正文合适位置嵌入精炼图例（逻辑图用 ` ```mermaid `，控件/统计图用 ` ```genui `），无需等用户额外要求，严禁用 `custom-svg` 手绘逻辑图/流程图，切勿自创非法字段或破坏结构。"
             if already_has_genui
-            else f"4. 解答原理、流程、趋势对比或参数规律时，请主动遵循下列规范嵌入图例或交互可视化（无需等用户要求）：\n{GENERATIVE_UI_PROMPT_GUIDE}"
+            else f"4. 解答原理、流程、趋势对比或参数规律时，请主动遵循下列规范嵌入 ` ```mermaid ` 逻辑图或 ` ```genui ` 交互可视化（无需等用户要求）：\n{GENERATIVE_UI_PROMPT_GUIDE}"
         )
 
         return (
@@ -372,7 +382,7 @@ class QaAgentOrchestrator:
             "   - 写入 `outputs/` 的新文件或覆盖更新后的产物都会**自动发布**；仅当需要自定义标题 `title`、从 `work/` 发布产物，或将交互微应用发布为无框 `kind=\"widget\"`（建议先写入 `work/xxx.html` 再调用 `publish_artifact(\"work/xxx.html\", kind=\"widget\")`）时再调用 `publish_artifact`。\n"
             "   - 在回复 Markdown 正文中引用图表或文件链接时请写 `![说明](outputs/xxx.png)` 或 `[下载课件](outputs/xxx.pptx)`，系统会自动重写为安全访问地址（代码块与 JSON 内路径不会重写）。\n"
             f"{genui_section}\n"
-            "5. 如果用户的问题只是常规课堂答疑、无需执行代码或生成文件时不必强行调用工具，但仍应按视觉原则在回答中主动配出有帮助的 ` ```genui ` 图例或示意图。"
+            "5. 如果用户的问题只是常规课堂答疑、无需执行代码或生成文件时不必强行调用工具，但仍应按视觉原则在回答中主动配出有帮助的 ` ```mermaid ` 逻辑图或 ` ```genui ` 交互图例。"
         )
 
     async def _execute_tool(

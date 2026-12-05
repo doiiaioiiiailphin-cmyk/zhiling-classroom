@@ -188,6 +188,12 @@ export interface GenUiChartNode {
   showLegend?: boolean;
 }
 
+export interface GenUiDiagramNode {
+  type: 'diagram';
+  title?: string;
+  code: string;
+}
+
 export interface GenUiCustomSvgNode {
   type: 'custom-svg';
   viewBox?: string;
@@ -223,6 +229,7 @@ export type GenUiNode =
   | GenUiSelectNode
   | GenUiDatePickerNode
   | GenUiChartNode
+  | GenUiDiagramNode
   | GenUiCustomSvgNode;
 
 export interface GenUiSpec {
@@ -434,6 +441,11 @@ const GenUiNodeSchema: z.ZodType<GenUiNode> = z.lazy(() =>
       showLegend: z.boolean().optional(),
     }),
     z.object({
+      type: z.literal('diagram'),
+      title: z.string().optional(),
+      code: z.string(),
+    }),
+    z.object({
       type: z.literal('custom-svg'),
       viewBox: z.string().optional(),
       width: z.union([z.number(), z.string()]).optional(),
@@ -458,6 +470,40 @@ function sanitizeJsonText(raw: string): string {
     .replace(/,\s*([}\]])/g, '$1');
 }
 
+function normalizeDiagramNodeAliases(node: unknown): unknown {
+  if (!node || typeof node !== 'object' || Array.isArray(node)) {
+    return node;
+  }
+  const copy: Record<string, unknown> = { ...(node as Record<string, unknown>) };
+  if (copy.type === 'diagram' && typeof copy.code !== 'string') {
+    const alias =
+      typeof copy.mermaid === 'string'
+        ? copy.mermaid
+        : typeof copy.content === 'string'
+          ? copy.content
+          : undefined;
+    if (alias !== undefined) {
+      copy.code = alias;
+    }
+    delete copy.mermaid;
+    delete copy.content;
+  }
+  if (Array.isArray(copy.children)) {
+    copy.children = copy.children.map(normalizeDiagramNodeAliases);
+  }
+  if (Array.isArray(copy.items)) {
+    copy.items = copy.items.map((item) => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
+      const itemObj = { ...(item as Record<string, unknown>) };
+      if (Array.isArray(itemObj.children)) {
+        itemObj.children = itemObj.children.map(normalizeDiagramNodeAliases);
+      }
+      return itemObj;
+    });
+  }
+  return copy;
+}
+
 export function parseGenUiSpec(
   rawJson: string
 ): { ok: true; spec: GenUiSpec } | { ok: false; error: string } {
@@ -473,9 +519,9 @@ export function parseGenUiSpec(
     // Graceful coercion if model emitted a bare node without wrapping in { root: ... }
     const normalizedObj =
       'root' in record
-        ? record
+        ? { ...record, root: normalizeDiagramNodeAliases(record.root) }
         : typeof record.type === 'string'
-          ? { root: record }
+          ? { root: normalizeDiagramNodeAliases(record) }
           : record;
 
     const validated = GenUiSpecSchema.safeParse(normalizedObj);

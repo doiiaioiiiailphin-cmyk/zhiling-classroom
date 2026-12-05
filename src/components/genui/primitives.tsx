@@ -10,6 +10,7 @@ import { Calendar, Check, ChevronDown, ChevronLeft, ChevronRight } from 'lucide-
 import { CustomSvg } from './CustomSvg';
 import { interpolateString, type GenUiScalar, type GenUiStateMap } from './expression';
 import { GenChart } from './GenChart';
+import { GenDiagram } from './GenDiagram';
 import { GenIcon } from './iconRegistry';
 import type { GenUiAction, GenUiNode } from './schema';
 
@@ -726,6 +727,14 @@ export const GenUiNodeView: React.FC<{ node: GenUiNode; ctx: GenUiRenderContext 
 
       case 'chart':
         return <GenChart node={node} state={state} />;
+
+      case 'diagram':
+        return (
+          <GenDiagram
+            code={interpolateString(node.code, state)}
+            title={node.title ? interpolateString(node.title, state) : undefined}
+          />
+        );
 
       case 'custom-svg':
         return (

@@ -14,7 +14,7 @@ import {
   ZoomIn,
 } from 'lucide-react';
 import { copyTextToClipboard, downloadArtifactFile } from '../../utils/fileDownload';
-import { ChromelessWidgetFrame, GenUiRenderer } from '../genui';
+import { ChromelessWidgetFrame, GenDiagram, GenUiRenderer } from '../genui';
 import { InlineHtmlArtifact } from './InlineHtmlArtifact';
 
 interface MarkdownRendererProps {
@@ -117,7 +117,7 @@ function hasTrailingUnclosedVisualFence(source: string, allowGenUi = true): bool
   const lastIdx = source.lastIndexOf('```');
   const tail = source.slice(lastIdx + 3, lastIdx + 36).toLowerCase();
   return allowGenUi
-    ? /^(?:genui-html|genui|ui|widget|html-preview|html|htm)\b/.test(tail.trimStart())
+    ? /^(?:genui-html|genui|ui|widget|mermaid|html-preview|html|htm)\b/.test(tail.trimStart())
     : /^(?:html-preview|html|htm)\b/.test(tail.trimStart());
 }
 
@@ -529,6 +529,10 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
 
           if (allowGenUi && !isCompact && (lang === 'genui-html' || lang === 'widget')) {
             return <ChromelessWidgetFrame html={rawCode} isStreaming={isTrailingFence} />;
+          }
+
+          if (allowGenUi && !isCompact && lang === 'mermaid') {
+            return <GenDiagram code={rawCode} isStreaming={isTrailingFence} />;
           }
 
           if (

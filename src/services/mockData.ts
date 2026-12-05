@@ -34,7 +34,7 @@ import type {
 } from '../types/domain';
 import { reconcileNoteDraftTimestamps } from '../utils/stickyNoteTimestamps';
 
-const STORAGE_KEY = 'zhiling_class_demo_state_v5';
+const STORAGE_KEY = 'zhiling_class_demo_state_v7';
 
 interface MockDatabase {
   folders: FolderItem[];
@@ -535,7 +535,7 @@ function createInitialMockDb(): MockDatabase {
             },
           ],
           content:
-            `结合本堂课周教授的讲解 [08:40]，除以 $\\sqrt{d_k}$ 的核心原因如下：\n\n1. **控制点积方差**：当 $Q$、$K$ 分量均值为 $0$、方差为 $1$ 时，未缩放的点积方差会放大为 $d_k$。\n2. **稳定 Softmax 梯度**：除以 $\\sqrt{d_k}$ 可把点积方差重新拉回 $1$，避免权重落入梯度趋零的饱和区。\n\n\`\`\`genui\n${DEMO_GENUI_CHARTS_JSON}\n\`\`\`\n\n拖动下方控制器中的**滑块**或切换控制选项，可直接观察自定义矢量仪表的角度与缩放因子 $\\sqrt{d_k}$ 实时变化：\n\n\`\`\`genui\n${DEMO_GENUI_CONTROLS_AND_GAUGE_JSON}\n\`\`\`\n\n\`\`\`python\nimport math, torch\nscores = torch.matmul(Q, K.transpose(-2, -1)) / math.sqrt(d_k)\nweights = torch.softmax(scores, dim=-1)\n\`\`\``,
+            `结合本堂课周教授的讲解 [08:40]，除以 $\\sqrt{d_k}$ 的核心原因如下：\n\n1. **控制点积方差**：当 $Q$、$K$ 分量均值为 $0$、方差为 $1$ 时，未缩放的点积方差会放大为 $d_k$。\n2. **稳定 Softmax 梯度**：除以 $\\sqrt{d_k}$ 可把点积方差重新拉回 $1$，避免权重落入梯度趋零的饱和区。\n\n\`\`\`mermaid\n${DEMO_MERMAID_LOGIC_FLOW}\n\`\`\`\n\n\`\`\`genui\n${DEMO_GENUI_CHARTS_JSON}\n\`\`\`\n\n拖动下方控制器中的**滑块**或切换控制选项，可直接观察自定义矢量仪表的角度与缩放因子 $\\sqrt{d_k}$ 实时变化：\n\n\`\`\`genui\n${DEMO_GENUI_CONTROLS_AND_GAUGE_JSON}\n\`\`\`\n\n\`\`\`python\nimport math, torch\nscores = torch.matmul(Q, K.transpose(-2, -1)) / math.sqrt(d_k)\nweights = torch.softmax(scores, dim=-1)\n\`\`\``,
           createdAt: '2026-11-14T14:12:03Z',
         },
         {
@@ -742,6 +742,12 @@ const DEMO_SCALING_CHART_URL = makeMockChartPngDataUrlSafe();
 function makeMockChartPngDataUrlSafe(): string {
   return makeMockScalingChartUrl();
 }
+
+const DEMO_MERMAID_LOGIC_FLOW = `flowchart TD
+    A["Q / K 矩阵乘法\n计算原始相关性"] --> B["除以 √d_k\n控制点积方差"]
+    B --> C["Softmax 归一化\n稳定梯度分布"]
+    C --> D["加权求和 V\n输出上下文表征"]
+    style D fill:#111827,stroke:#111827,color:#FFFFFF`;
 
 const DEMO_GENUI_CHARTS_JSON = JSON.stringify(
   {
