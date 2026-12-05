@@ -208,6 +208,98 @@ def build_anki_tsv(workspace: Workspace) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _format_srt_ms(ms: int) -> str:
+    total_ms = max(0, int(ms))
+    hours, rem = divmod(total_ms, 3_600_000)
+    mins, rem = divmod(rem, 60_000)
+    secs, millis = divmod(rem, 1_000)
+    return f"{hours:02d}:{mins:02d}:{secs:02d},{millis:03d}"
+
+
+def _format_vtt_ms(ms: int) -> str:
+    total_ms = max(0, int(ms))
+    hours, rem = divmod(total_ms, 3_600_000)
+    mins, rem = divmod(rem, 60_000)
+    secs, millis = divmod(rem, 1_000)
+    return f"{hours:02d}:{mins:02d}:{secs:02d}.{millis:03d}"
+
+
+def _format_lrc_ms(ms: int) -> str:
+    total_ms = max(0, int(ms))
+    total_mins, rem = divmod(total_ms, 60_000)
+    secs, rem_ms = divmod(rem, 1_000)
+    centis = rem_ms // 10
+    return f"[{total_mins:02d}:{secs:02d}.{centis:02d}]"
+
+
+def _collect_timed_utterances(workspace: Workspace) -> list[tuple[int, int, str, str]]:
+    """Collect (start_ms, end_ms, speaker_label, cleaned_text) sorted chronologically."""
+    raw_items: list[tuple[int, int, int, int, str, str]] = []
+    for seg in workspace.segments:
+        for u_idx, utt in enumerate(seg.utterances):
+            raw_body = (utt.refined_text or utt.raw_text or "").strip()
+            if not raw_body:
+                continue
+            # Collapse blank lines inside a single subtitle cue so SRT/VTT cue blocks stay intact
+            cleaned_lines = [line.strip() for line in raw_body.splitlines() if line.strip()]
+            body = "\n".join(cleaned_lines)
+            if not body:
+                continue
+            start_ms = max(0, int(utt.start_time_ms))
+            end_ms = max(0, int(utt.end_time_ms))
+            speaker = (utt.speaker_label or "").strip()
+            raw_items.append((start_ms, seg.order_index, u_idx, end_ms, speaker, body))
+
+    raw_items.sort(key=lambda item: (item[0], item[1], item[2]))
+    cues: list[tuple[int, int, str, str]] = []
+    for idx, (start_ms, _seg_order, _u_idx, raw_end, speaker, body) in enumerate(raw_items):
+        next_start = raw_items[idx + 1][0] if idx + 1 < len(raw_items) else 0
+        if raw_end > start_ms:
+            end_ms = raw_end
+        elif next_start > start_ms:
+            end_ms = min(next_start, start_ms + 8_000)
+        else:
+            end_ms = start_ms + 3_000
+
+        if next_start > start_ms and end_ms > next_start:
+            end_ms = next_start
+        if end_ms < start_ms + 500:
+            end_ms = next_start if (next_start > start_ms and next_start < start_ms + 500) else start_ms + 500
+
+        cues.append((start_ms, end_ms, speaker, body))
+    return cues
+
+
+def build_srt(workspace: Workspace) -> str:
+    cues = _collect_timed_utterances(workspace)
+    if not cues:
+        return ""
+    blocks: list[str] = []
+    for idx, (start_ms, end_ms, speaker, body) in enumerate(cues, start=1):
+        text_line = f"[{speaker}] {body}" if speaker else body
+        blocks.append(f"{idx}\n{_format_srt_ms(start_ms)} --> {_format_srt_ms(end_ms)}\n{text_line}")
+    return "\n\n".join(blocks) + "\n"
+
+
+def build_vtt(workspace: Workspace) -> str:
+    cues = _collect_timed_utterances(workspace)
+    blocks: list[str] = ["WEBVTT"]
+    for idx, (start_ms, end_ms, speaker, body) in enumerate(cues, start=1):
+        text_line = f"[{speaker}] {body}" if speaker else body
+        blocks.append(f"{idx}\n{_format_vtt_ms(start_ms)} --> {_format_vtt_ms(end_ms)}\n{text_line}")
+    return "\n\n".join(blocks) + "\n"
+
+
+def build_lrc(workspace: Workspace) -> str:
+    cues = _collect_timed_utterances(workspace)
+    lines: list[str] = [f"[ti:{workspace.session.title}]"]
+    for start_ms, _end_ms, speaker, body in cues:
+        single_line = " ".join(part.strip() for part in body.splitlines() if part.strip())
+        content = f"{speaker}：{single_line}" if speaker else single_line
+        lines.append(f"{_format_lrc_ms(start_ms)} {content}")
+    return "\n".join(lines) + "\n"
+
+
 class _DocxBuilder:
     """Zero-dependency OpenXML (.docx) generator styled in Feishu classic office blue."""
 
@@ -576,6 +668,15 @@ def export_session_document(
         case "anki":
             raw = build_anki_tsv(workspace).encode("utf-8")
             ext, mime = "tsv", "text/tab-separated-values; charset=utf-8"
+        case "srt":
+            raw = build_srt(workspace).encode("utf-8")
+            ext, mime = "srt", "application/x-subrip; charset=utf-8"
+        case "vtt":
+            raw = build_vtt(workspace).encode("utf-8")
+            ext, mime = "vtt", "text/vtt; charset=utf-8"
+        case "lrc":
+            raw = build_lrc(workspace).encode("utf-8")
+            ext, mime = "lrc", "text/plain; charset=utf-8"
     filename = f"{base_name}.{ext}"
     encoded = quote(filename, safe="")
     headers = {

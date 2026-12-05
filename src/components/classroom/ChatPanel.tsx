@@ -154,7 +154,7 @@ const ChatMessageRow: React.FC<ChatMessageRowProps> = React.memo(
               )}
             </div>
           )}
-          <div className="max-w-[82%] rounded-2xl rounded-tr-sm bg-[#EBF2FF] px-4 py-2.5 text-[15px] leading-relaxed text-[#1F2329] whitespace-pre-wrap break-words">
+          <div className="max-w-[82%] rounded-2xl rounded-tr-sm bg-[#EBF2FF] px-4 py-2.5 text-[15px] leading-relaxed text-[#1F2329] whitespace-pre-wrap break-words select-text-force">
             {message.content}
           </div>
           {message.content.trim() && (
@@ -199,7 +199,7 @@ const ChatMessageRow: React.FC<ChatMessageRowProps> = React.memo(
     const fileArtifacts = artifacts.filter((a) => a.kind === 'file');
 
     return (
-      <div className={`w-full py-1 space-y-2.5 ${isLiveMessage ? 'animate-stream-block' : ''}`}>
+      <div className={`w-full py-1 space-y-2.5 select-text-force ${isLiveMessage ? 'animate-stream-block' : ''}`}>
         {hasThinking && (
           <ThinkingDisclosure
             thinking={message.thinking}

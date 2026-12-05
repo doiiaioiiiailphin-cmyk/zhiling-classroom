@@ -123,6 +123,31 @@ class Phases1To5BackendTests(unittest.TestCase):
             self.assertIn("#deck:知聆课堂::信竞：动态规划背包精讲", anki_res.text)
             self.assertIn("逆序枚举容量", anki_res.text)
 
+            # 5) Export timestamped subtitles/transcript formats: SRT, WebVTT, LRC
+            srt_res = client.post(f"/api/v1/sessions/{sid}/export", json={"format": "srt"})
+            self.assertEqual(srt_res.status_code, 200)
+            self.assertIn(".srt", srt_res.headers.get("Content-Disposition", ""))
+            self.assertIn("00:00:00,000 --> 00:00:05,000", srt_res.text)
+            self.assertIn("滚动数组", srt_res.text)
+
+            vtt_res = client.post(f"/api/v1/sessions/{sid}/export", json={"format": "vtt"})
+            self.assertEqual(vtt_res.status_code, 200)
+            self.assertIn(".vtt", vtt_res.headers.get("Content-Disposition", ""))
+            self.assertTrue(vtt_res.text.startswith("WEBVTT"))
+            self.assertIn("00:00:00.000 --> 00:00:05.000", vtt_res.text)
+            self.assertIn("滚动数组", vtt_res.text)
+
+            lrc_res = client.post(f"/api/v1/sessions/{sid}/export", json={"format": "lrc"})
+            self.assertEqual(lrc_res.status_code, 200)
+            self.assertIn(".lrc", lrc_res.headers.get("Content-Disposition", ""))
+            self.assertIn("[ti:信竞：动态规划背包精讲]", lrc_res.text)
+            self.assertIn("[00:00.00]", lrc_res.text)
+            self.assertIn("滚动数组", lrc_res.text)
+
+            # 6) Desktop pywebview window MUST keep text_select=True so users can drag-select & copy
+            desktop_src = Path(__file__).resolve().parents[1] / "desktop_shell.py"
+            self.assertIn("text_select=True", desktop_src.read_text(encoding="utf-8"))
+
     def test_phase2_audio_range_playback_and_wav_resampling(self):
         with self.make_client() as client:
             sid = client.post("/api/v1/sessions", json={"folderId": None}).json()["data"]["session"]["id"]

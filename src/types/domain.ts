@@ -140,8 +140,10 @@ export interface FlashcardItem {
   tag: string;
 }
 
+export type DocumentExportFormat = 'markdown' | 'docx' | 'txt' | 'srt' | 'vtt' | 'lrc';
+
 export interface SessionExportRequest {
-  format: 'markdown' | 'docx' | 'txt' | 'anki';
+  format: DocumentExportFormat | 'anki';
   includeStudyNote?: boolean;
   includeHighlights?: boolean;
   includeChat?: boolean;
@@ -454,7 +456,7 @@ export interface AppSettings {
   qaSandbox?: QaSandboxSettings;
   enableVadAutoPause: boolean;
   autoSaveSession: boolean;
-  defaultExportFormat: 'markdown' | 'docx' | 'txt';
+  defaultExportFormat: DocumentExportFormat;
 }
 
 // WebSocket 实时事件消息定义（后端推送给前端）

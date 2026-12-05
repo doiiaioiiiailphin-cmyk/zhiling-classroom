@@ -995,6 +995,27 @@ function saveDb(db: MockDatabase): void {
   }
 }
 
+function formatSrtTimestamp(ms: number): string {
+  const totalMs = Math.max(0, Math.floor(ms));
+  const hours = Math.floor(totalMs / 3_600_000);
+  const mins = Math.floor((totalMs % 3_600_000) / 60_000);
+  const secs = Math.floor((totalMs % 60_000) / 1_000);
+  const millis = totalMs % 1_000;
+  return `${String(hours).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')},${String(millis).padStart(3, '0')}`;
+}
+
+function formatVttTimestamp(ms: number): string {
+  return formatSrtTimestamp(ms).replace(',', '.');
+}
+
+function formatLrcTimestamp(ms: number): string {
+  const totalMs = Math.max(0, Math.floor(ms));
+  const mins = Math.floor(totalMs / 60_000);
+  const secs = Math.floor((totalMs % 60_000) / 1_000);
+  const centis = Math.floor((totalMs % 1_000) / 10);
+  return `[${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${String(centis).padStart(2, '0')}]`;
+}
+
 export const mockAdapter = {
   async listFolders(): Promise<FolderItem[]> {
     const db = loadDb();
@@ -1616,7 +1637,86 @@ export const mockAdapter = {
     const ws = db.workspaces[sessionId];
     if (!session || !ws) throw new Error('未找到对应课堂');
     const ext = req.format === 'markdown' ? 'md' : req.format === 'anki' ? 'tsv' : req.format;
-    const content = `# ${session.title}\n\n${ws.studyNote?.contentMarkdown ?? ''}\n`;
+    const isSubtitle = req.format === 'srt' || req.format === 'vtt' || req.format === 'lrc';
+
+    if (isSubtitle) {
+      const cues = ws.segments
+        .flatMap((seg) =>
+          seg.utterances
+            .map((u) => ({
+              startMs: Math.max(0, u.startTimeMs),
+              endMs: u.endTimeMs,
+              speaker: (u.speakerLabel || '').trim(),
+              body: (u.isRefined ? u.refinedText : u.rawText).trim(),
+            }))
+            .filter((item) => item.body.length > 0)
+        )
+        .sort((a, b) => a.startMs - b.startMs);
+
+      const normalized = cues.map((item, idx) => {
+        const nextStart = idx + 1 < cues.length ? cues[idx + 1].startMs : 0;
+        let endMs =
+          item.endMs > item.startMs
+            ? item.endMs
+            : nextStart > item.startMs
+              ? Math.min(nextStart, item.startMs + 8_000)
+              : item.startMs + 3_000;
+        if (nextStart > item.startMs && endMs > nextStart) endMs = nextStart;
+        if (endMs < item.startMs + 500) {
+          endMs = nextStart > item.startMs && nextStart < item.startMs + 500 ? nextStart : item.startMs + 500;
+        }
+        return { ...item, endMs };
+      });
+
+      let content = '';
+      let mime = 'text/plain;charset=utf-8';
+      if (req.format === 'srt') {
+        content = normalized
+          .map((c, idx) => {
+            const line = c.speaker ? `[${c.speaker}] ${c.body}` : c.body;
+            return `${idx + 1}\n${formatSrtTimestamp(c.startMs)} --> ${formatSrtTimestamp(c.endMs)}\n${line}`;
+          })
+          .join('\n\n')
+          .concat(normalized.length ? '\n' : '');
+        mime = 'application/x-subrip;charset=utf-8';
+      } else if (req.format === 'vtt') {
+        const body = normalized.map((c, idx) => {
+          const line = c.speaker ? `[${c.speaker}] ${c.body}` : c.body;
+          return `${idx + 1}\n${formatVttTimestamp(c.startMs)} --> ${formatVttTimestamp(c.endMs)}\n${line}`;
+        });
+        content = ['WEBVTT', ...body].join('\n\n') + '\n';
+        mime = 'text/vtt;charset=utf-8';
+      } else {
+        const lines = [`[ti:${session.title}]`];
+        for (const c of normalized) {
+          const single = c.body.replace(/\s*\n\s*/g, ' ').trim();
+          lines.push(`${formatLrcTimestamp(c.startMs)} ${c.speaker ? `${c.speaker}：` : ''}${single}`);
+        }
+        content = lines.join('\n') + '\n';
+      }
+
+      return {
+        blob: new Blob([content], { type: mime }),
+        filename: `${session.title}.${ext}`,
+      };
+    }
+
+    const parts: string[] = [`# ${session.title}`, ''];
+    if (req.includeStudyNote && ws.studyNote?.contentMarkdown) {
+      parts.push('## 一、全课精编笔记', '', ws.studyNote.contentMarkdown, '');
+    }
+    if (req.includeTranscript && ws.segments.length > 0) {
+      parts.push('## 四、分段课堂逐字精修记录', '');
+      for (const seg of ws.segments) {
+        parts.push(`### ${seg.orderIndex}. ${seg.topicTitle}`, '');
+        for (const u of seg.utterances) {
+          const body = (u.isRefined ? u.refinedText : u.rawText).trim();
+          if (body) parts.push(`- [${u.timestampText}] ${u.speakerLabel}：${body}`);
+        }
+        parts.push('');
+      }
+    }
+    const content = parts.join('\n');
     return {
       blob: new Blob([content], { type: 'text/plain;charset=utf-8' }),
       filename: `${session.title}.${ext}`,

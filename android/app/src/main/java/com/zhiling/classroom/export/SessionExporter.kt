@@ -15,9 +15,16 @@ data class ExportedDocument(
 )
 
 /**
- * 与桌面端 backend/app/services/exporter.py 对齐的四格式导出器（Markdown / TXT / Anki / DOCX）。
+ * 与桌面端 backend/app/services/exporter.py 对齐的多格式导出器（Markdown / TXT / Anki / DOCX / SRT / WebVTT / LRC）。
  */
 object SessionExporter {
+
+    private data class TimedCue(
+        val startMs: Long,
+        val endMs: Long,
+        val speaker: String,
+        val body: String,
+    )
 
     fun export(ws: WorkspacePayload, req: SessionExportRequest): ExportedDocument {
         val safeTitle = ws.session.title
@@ -33,6 +40,18 @@ object SessionExporter {
             "anki" -> {
                 val content = buildAnkiTsv(ws)
                 pack(content.toByteArray(Charsets.UTF_8), "text/tab-separated-values; charset=utf-8", "$safeTitle-anki.tsv")
+            }
+            "srt" -> {
+                val content = buildSrt(ws)
+                pack(content.toByteArray(Charsets.UTF_8), "application/x-subrip; charset=utf-8", "$safeTitle.srt")
+            }
+            "vtt" -> {
+                val content = buildVtt(ws)
+                pack(content.toByteArray(Charsets.UTF_8), "text/vtt; charset=utf-8", "$safeTitle.vtt")
+            }
+            "lrc" -> {
+                val content = buildLrc(ws)
+                pack(content.toByteArray(Charsets.UTF_8), "text/plain; charset=utf-8", "$safeTitle.lrc")
             }
             "docx" -> {
                 val bytes = buildDocx(ws, req)
@@ -142,6 +161,111 @@ object SessionExporter {
             val back = card.back.replace("\t", " ").replace("\n", "<br>")
             val tag = card.tag.replace("\t", " ").replace(" ", "_")
             appendLine("$front\t$back\t$tag")
+        }
+    }
+
+    private fun formatSrtMs(ms: Long): String {
+        val total = ms.coerceAtLeast(0L)
+        val hours = total / 3_600_000L
+        val mins = (total % 3_600_000L) / 60_000L
+        val secs = (total % 60_000L) / 1_000L
+        val millis = total % 1_000L
+        return "%02d:%02d:%02d,%03d".format(hours, mins, secs, millis)
+    }
+
+    private fun formatVttMs(ms: Long): String {
+        val total = ms.coerceAtLeast(0L)
+        val hours = total / 3_600_000L
+        val mins = (total % 3_600_000L) / 60_000L
+        val secs = (total % 60_000L) / 1_000L
+        val millis = total % 1_000L
+        return "%02d:%02d:%02d.%03d".format(hours, mins, secs, millis)
+    }
+
+    private fun formatLrcMs(ms: Long): String {
+        val total = ms.coerceAtLeast(0L)
+        val mins = total / 60_000L
+        val secs = (total % 60_000L) / 1_000L
+        val centis = (total % 1_000L) / 10L
+        return "[%02d:%02d.%02d]".format(mins, secs, centis)
+    }
+
+    private fun collectTimedCues(ws: WorkspacePayload): List<TimedCue> {
+        data class RawRow(
+            val startMs: Long,
+            val segOrder: Int,
+            val uIdx: Int,
+            val rawEndMs: Long,
+            val speaker: String,
+            val body: String,
+        )
+
+        val rows = ArrayList<RawRow>()
+        for (seg in ws.segments) {
+            seg.utterances.forEachIndexed { uIdx, u ->
+                val rawBody = (if (u.isRefined) u.refinedText else u.rawText).trim()
+                if (rawBody.isBlank()) return@forEachIndexed
+                val cleaned = rawBody.lines().map { it.trim() }.filter { it.isNotEmpty() }.joinToString("\n")
+                if (cleaned.isEmpty()) return@forEachIndexed
+                rows.add(
+                    RawRow(
+                        startMs = u.startTimeMs.coerceAtLeast(0L),
+                        segOrder = seg.orderIndex,
+                        uIdx = uIdx,
+                        rawEndMs = u.endTimeMs.coerceAtLeast(0L),
+                        speaker = u.speakerLabel.trim(),
+                        body = cleaned,
+                    ),
+                )
+            }
+        }
+        rows.sortWith(compareBy<RawRow>({ it.startMs }, { it.segOrder }, { it.uIdx }))
+
+        val cues = ArrayList<TimedCue>(rows.size)
+        for (i in rows.indices) {
+            val cur = rows[i]
+            val nextStart = if (i + 1 < rows.size) rows[i + 1].startMs else 0L
+            var endMs = when {
+                cur.rawEndMs > cur.startMs -> cur.rawEndMs
+                nextStart > cur.startMs -> minOf(nextStart, cur.startMs + 8_000L)
+                else -> cur.startMs + 3_000L
+            }
+            if (nextStart > cur.startMs && endMs > nextStart) {
+                endMs = nextStart
+            }
+            if (endMs < cur.startMs + 500L) {
+                endMs = if (nextStart > cur.startMs && nextStart < cur.startMs + 500L) nextStart else cur.startMs + 500L
+            }
+            cues.add(TimedCue(cur.startMs, endMs, cur.speaker, cur.body))
+        }
+        return cues
+    }
+
+    private fun buildSrt(ws: WorkspacePayload): String {
+        val cues = collectTimedCues(ws)
+        if (cues.isEmpty()) return ""
+        return cues.mapIndexed { idx, cue ->
+            val line = if (cue.speaker.isNotEmpty()) "[${cue.speaker}] ${cue.body}" else cue.body
+            "${idx + 1}\n${formatSrtMs(cue.startMs)} --> ${formatSrtMs(cue.endMs)}\n$line"
+        }.joinToString("\n\n") + "\n"
+    }
+
+    private fun buildVtt(ws: WorkspacePayload): String {
+        val cues = collectTimedCues(ws)
+        val header = listOf("WEBVTT")
+        val body = cues.mapIndexed { idx, cue ->
+            val line = if (cue.speaker.isNotEmpty()) "[${cue.speaker}] ${cue.body}" else cue.body
+            "${idx + 1}\n${formatVttMs(cue.startMs)} --> ${formatVttMs(cue.endMs)}\n$line"
+        }
+        return (header + body).joinToString("\n\n") + "\n"
+    }
+
+    private fun buildLrc(ws: WorkspacePayload): String = buildString {
+        appendLine("[ti:${ws.session.title}]")
+        for (cue in collectTimedCues(ws)) {
+            val single = cue.body.lines().map { it.trim() }.filter { it.isNotEmpty() }.joinToString(" ")
+            val content = if (cue.speaker.isNotEmpty()) "${cue.speaker}：$single" else single
+            appendLine("${formatLrcMs(cue.startMs)} $content")
         }
     }
 

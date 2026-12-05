@@ -36,6 +36,7 @@ import {
   useViewportLayout,
 } from '../../utils/desktopBridge';
 import { triggerHaptic } from '../../utils/springPhysics';
+import { copyTextToClipboard } from '../../utils/fileDownload';
 import {
   mapStickyAnchorsToUtterances,
   PAPER_THEMES,
@@ -307,7 +308,9 @@ const UtteranceRow: React.FC<UtteranceRowProps> = React.memo(
         onPointerLeave={clearLongPressTimers}
         onContextMenu={handleRowContextMenu}
         className={`relative group rounded-lg px-2.5 py-2 -mx-2.5 transition-all duration-150 ${
-          isBatchMode ? 'flex items-start gap-2.5 cursor-pointer select-none' : 'space-y-1.5'
+          isBatchMode
+            ? 'flex items-start gap-2.5 cursor-pointer select-none'
+            : `space-y-1.5 ${enableLongPress ? '' : 'select-text-force'}`
         } ${
           !isBatchMode && enableLongPress && !isEditingText && !isEditingNote && !isEditingSpk
             ? 'mobile-longpress-target'
@@ -1149,6 +1152,7 @@ export const TranscriptPanel: React.FC = React.memo(() => {
   } | null>(null);
   const [selectionBar, setSelectionBar] = useState<{
     text: string;
+    askText: string;
     x: number;
     y: number;
   } | null>(null);
@@ -1977,9 +1981,10 @@ export const TranscriptPanel: React.FC = React.memo(() => {
           label: activeSelText ? '复制选中文字' : '复制此句文字',
           icon: Copy,
           onClick: () => {
-            void navigator.clipboard?.writeText(textToCopy).then(
-              () => showNotice('info', activeSelText ? '已复制选中文字' : '已复制该条转写文字'),
-              () => showNotice('error', '复制失败，请手动复制')
+            void copyTextToClipboard(textToCopy).then((ok) =>
+              ok
+                ? showNotice('info', activeSelText ? '已复制选中文字' : '已复制该条转写文字')
+                : showNotice('error', '复制失败，请手动复制')
             );
           },
         },
@@ -2223,7 +2228,7 @@ export const TranscriptPanel: React.FC = React.memo(() => {
     if (isMobileInteraction || enableLongPress || batchDeleteMode) return;
     const sel = window.getSelection();
     const text = sel?.toString().trim() ?? '';
-    if (!text || text.length < 2 || !sel || sel.rangeCount === 0) {
+    if (!text || !sel || sel.rangeCount === 0) {
       setSelectionBar(null);
       return;
     }
@@ -2233,8 +2238,9 @@ export const TranscriptPanel: React.FC = React.memo(() => {
       return;
     }
     setSelectionBar({
-      text: text.slice(0, 360),
-      x: Math.max(120, Math.min(window.innerWidth - 140, rect.left + rect.width / 2)),
+      text,
+      askText: text.slice(0, 360),
+      x: Math.max(150, Math.min(window.innerWidth - 160, rect.left + rect.width / 2)),
       y: Math.max(56, rect.top - 46),
     });
   };
@@ -2375,7 +2381,7 @@ export const TranscriptPanel: React.FC = React.memo(() => {
         </div>
       )}
 
-      {/* 划词追问浮动工具条 */}
+      {/* 划词快捷工具条（复制 / 追问 AI） */}
       {selectionBar && !batchDeleteMode && (
         <div
           style={{ left: `${selectionBar.x}px`, top: `${selectionBar.y}px` }}
@@ -2384,7 +2390,21 @@ export const TranscriptPanel: React.FC = React.memo(() => {
         >
           <button
             type="button"
-            onClick={() => handleAskAboutText(selectionBar.text)}
+            onClick={() => {
+              const target = selectionBar.text;
+              void copyTextToClipboard(target).then((ok) =>
+                showNotice(ok ? 'info' : 'error', ok ? '已复制选中文字' : '复制失败，请手动复制')
+              );
+              setSelectionBar(null);
+            }}
+            className="h-8 px-2.5 rounded-lg border border-[#DEE0E3] bg-white hover:bg-[#F2F3F5] text-[#1F2329] text-[14px] font-medium inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <Copy className="w-3.5 h-3.5" />
+            <span>复制</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => handleAskAboutText(selectionBar.askText)}
             className="h-8 px-3 rounded-lg bg-[#1456F0] hover:bg-[#3370FF] text-white text-[14px] font-medium inline-flex items-center gap-1.5 cursor-pointer"
           >
             <MessageSquarePlus className="w-3.5 h-3.5" />
@@ -2421,7 +2441,7 @@ export const TranscriptPanel: React.FC = React.memo(() => {
           }}
           onMouseUp={handleMouseUpSelection}
           className={`flex-1 overflow-y-auto overscroll-contain-y ${
-            isMobileInteraction || batchDeleteMode || isDraggingSelection ? 'select-none' : ''
+            isMobileInteraction || batchDeleteMode || isDraggingSelection ? 'select-none' : 'select-text-force'
           } ${
             viewport.isCompactWidth
               ? batchDeleteMode

@@ -69,6 +69,13 @@
   user-select: auto;
 }
 
+/* 确保桌面 WebView2 / WKWebView 与网页端正文的框选复制始终可用 */
+.select-text-force {
+  -webkit-user-select: text;
+  user-select: text;
+  cursor: auto;
+}
+
 /* 无边框桌面端主窗口与实时字幕小窗：根画布完全透明，以呈现抗锯齿 16px 自定义圆角与桌面歌词穿透效果 */
 html.desktop-shell-mode,
 html.desktop-shell-mode body,

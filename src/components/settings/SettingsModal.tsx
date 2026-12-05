@@ -58,11 +58,26 @@ const SETTINGS_TABS: Array<{
   { key: 'general', label: '音频与常规', icon: SlidersHorizontal },
 ];
 
-const EXPORT_FORMAT_LABELS: Record<'markdown' | 'docx' | 'txt', string> = {
+const EXPORT_FORMAT_LABELS: Record<
+  'markdown' | 'docx' | 'txt' | 'srt' | 'vtt' | 'lrc',
+  string
+> = {
   markdown: 'Markdown',
   docx: 'Word',
   txt: '纯文本',
+  srt: 'SRT 字幕',
+  vtt: 'WebVTT',
+  lrc: 'LRC 时间轴',
 };
+
+const DEFAULT_EXPORT_FORMAT_OPTIONS = [
+  { value: 'markdown', label: 'Markdown 文档 (.md)' },
+  { value: 'docx', label: 'Word 文档 (.docx)' },
+  { value: 'txt', label: '纯文本记录 (.txt)' },
+  { value: 'srt', label: 'SRT 字幕 (.srt)' },
+  { value: 'vtt', label: 'WebVTT 字幕 (.vtt)' },
+  { value: 'lrc', label: 'LRC 时间轴 (.lrc)' },
+];
 
 export const SettingsModal: React.FC = () => {
   const {
@@ -1292,11 +1307,7 @@ export const SettingsModal: React.FC = () => {
               </label>
               <Select
                 value={settings.defaultExportFormat}
-                options={[
-                  { value: 'markdown', label: 'Markdown 文档 (.md)' },
-                  { value: 'docx', label: 'Word 文档 (.docx)' },
-                  { value: 'txt', label: '纯文本记录 (.txt)' },
-                ]}
+                options={DEFAULT_EXPORT_FORMAT_OPTIONS}
                 onChange={(val) =>
                   void updateSettings((prev) => ({
                     ...prev,
@@ -2595,11 +2606,7 @@ export const SettingsModal: React.FC = () => {
                     </label>
                     <Select
                       value={settings.defaultExportFormat}
-                      options={[
-                        { value: 'markdown', label: 'Markdown 文档 (.md)' },
-                        { value: 'docx', label: 'Word 文档 (.docx)' },
-                        { value: 'txt', label: '纯文本记录 (.txt)' },
-                      ]}
+                      options={DEFAULT_EXPORT_FORMAT_OPTIONS}
                       onChange={(val) =>
                         void updateSettings((prev) => ({
                           ...prev,

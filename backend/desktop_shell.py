@@ -1719,6 +1719,7 @@ def main() -> None:
         frameless=True,
         transparent=True,
         easy_drag=False,
+        text_select=True,
         hidden=is_self_test,
         js_api=bridge,
     )

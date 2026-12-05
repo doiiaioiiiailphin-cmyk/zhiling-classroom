@@ -19,6 +19,7 @@ import { useSmoothStream } from '../../hooks/useSmoothStream';
 import { AddonDownloadCancelled, api } from '../../services/api';
 import { useAppStore } from '../../store/useAppStore';
 import type {
+  DocumentExportFormat,
   FlashcardItem,
   SessionExportRequest,
   SessionStudyNote,
@@ -31,6 +32,54 @@ import { Modal } from '../ui/Modal';
 import { ThinkingDisclosure } from '../ui/ThinkingDisclosure';
 
 type ModalTab = 'notes' | 'flashcards' | 'export';
+
+const DOCUMENT_FORMAT_OPTIONS: Array<{
+  value: DocumentExportFormat;
+  title: string;
+  desc: string;
+}> = [
+  {
+    value: 'markdown',
+    title: 'Markdown (.md)',
+    desc: '适配 Obsidian / Notion / Typora，保留公式与表格',
+  },
+  {
+    value: 'docx',
+    title: 'Word 文档 (.docx)',
+    desc: '办公蓝标题与双栏术语表排版，适合打印与提交',
+  },
+  {
+    value: 'txt',
+    title: '纯文本 (.txt)',
+    desc: '清爽无格式纯文本归档，兼容任意阅读器',
+  },
+];
+
+const SUBTITLE_FORMAT_OPTIONS: Array<{
+  value: DocumentExportFormat;
+  title: string;
+  desc: string;
+}> = [
+  {
+    value: 'srt',
+    title: 'SRT 字幕 (.srt)',
+    desc: '标准毫秒级时间轴，适配剪映 / PR / 播放器与 AI 处理',
+  },
+  {
+    value: 'vtt',
+    title: 'WebVTT (.vtt)',
+    desc: '网页与流媒体通用字幕格式，含完整讲话人标识',
+  },
+  {
+    value: 'lrc',
+    title: 'LRC 时间轴 (.lrc)',
+    desc: '精简 [MM:SS.xx] 逐句时间轴，适合文本速览与对齐',
+  },
+];
+
+function isSubtitleExportFormat(fmt: DocumentExportFormat): boolean {
+  return fmt === 'srt' || fmt === 'vtt' || fmt === 'lrc';
+}
 
 export const SessionNotesExportModal: React.FC = () => {
   const modalState = useAppStore((s) => s.notesExportModal);
@@ -66,9 +115,7 @@ export const SessionNotesExportModal: React.FC = () => {
   const [masteredIds, setMasteredIds] = useState<Record<string, boolean>>({});
 
   // 导出选项状态
-  const [exportFormat, setExportFormat] = useState<'markdown' | 'docx' | 'txt'>(
-    defaultExportFormat
-  );
+  const [exportFormat, setExportFormat] = useState<DocumentExportFormat>(defaultExportFormat);
   const [includeStudyNote, setIncludeStudyNote] = useState(true);
   const [includeHighlights, setIncludeHighlights] = useState(true);
   const [includeChat, setIncludeChat] = useState(true);
@@ -250,7 +297,9 @@ export const SessionNotesExportModal: React.FC = () => {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [modalState.open, useMobilePageLayout, canClose, closeNotesExportModal]);
 
+  const isSubtitleFormat = isSubtitleExportFormat(exportFormat);
   const canExportAny =
+    isSubtitleFormat ||
     includeStudyNote ||
     includeHighlights ||
     includeChat ||
@@ -366,7 +415,7 @@ export const SessionNotesExportModal: React.FC = () => {
             </div>
           ) : tab === 'notes' ? (
             isGeneratingNote || effectiveNote?.contentMarkdown ? (
-              <div className="rounded-2xl border border-[#EAEDF1] bg-white p-4 shadow-[0_1px_2px_rgba(31,35,41,0.03)] space-y-3.5">
+              <div className="rounded-2xl border border-[#EAEDF1] bg-white p-4 shadow-[0_1px_2px_rgba(31,35,41,0.03)] space-y-3.5 select-text-force">
                 {(isGeneratingNote ? streamThinking : effectiveNote?.thinking) && (
                   <ThinkingDisclosure
                     thinking={isGeneratingNote ? streamThinking : effectiveNote?.thinking}
@@ -526,33 +575,16 @@ export const SessionNotesExportModal: React.FC = () => {
             <div className="space-y-4 pb-2">
               <section className="space-y-2">
                 <h3 className="text-[14px] font-medium text-[#646A73] px-1">
-                  选择导出文件格式
+                  笔记与文档格式
                 </h3>
-                <div className="space-y-2.5">
-                  {(
-                    [
-                      {
-                        value: 'markdown',
-                        title: 'Markdown (.md)',
-                        desc: '适配 Obsidian / Notion / Typora，保留公式与表格',
-                      },
-                      {
-                        value: 'docx',
-                        title: 'Word 文档 (.docx)',
-                        desc: '办公蓝标题与双栏术语表排版，适合打印与提交',
-                      },
-                      {
-                        value: 'txt',
-                        title: '纯文本 (.txt)',
-                        desc: '清爽无格式纯文本归档，兼容任意阅读器',
-                      },
-                    ] as const
-                  ).map((opt) => {
+                <div className="space-y-2">
+                  {DOCUMENT_FORMAT_OPTIONS.map((opt) => {
                     const selected = exportFormat === opt.value;
                     return (
                       <button
                         key={opt.value}
                         type="button"
+                        data-export-format={opt.value}
                         onClick={() => setExportFormat(opt.value)}
                         className={`w-full rounded-2xl border p-3.5 text-left space-y-1 transition-all cursor-pointer ${
                           selected
@@ -579,63 +611,105 @@ export const SessionNotesExportModal: React.FC = () => {
 
               <section className="space-y-2">
                 <h3 className="text-[14px] font-medium text-[#646A73] px-1">
-                  勾选导出包含的内容模块
+                  时间戳字幕与逐字稿
                 </h3>
-                <div className="rounded-2xl border border-[#EAEDF1] bg-white shadow-[0_1px_2px_rgba(31,35,41,0.03)] divide-y divide-[#F0F2F5] overflow-hidden">
-                  {(
-                    [
-                      {
-                        checked: includeStudyNote,
-                        set: setIncludeStudyNote,
-                        label: '一、全课精编笔记',
-                        hint: effectiveNote
-                          ? '已生成，将包含在文档首部'
-                          : '尚未生成（可切到「精编笔记」一键生成）',
-                      },
-                      {
-                        checked: includeHighlights,
-                        set: setIncludeHighlights,
-                        label: '二、核心术语与概念速查表',
-                        hint: '自动汇总各段落荧光笔标注的专业词汇与语境释义',
-                      },
-                      {
-                        checked: includeChat,
-                        set: setIncludeChat,
-                        label: '三、课堂问答精选记录',
-                        hint: '包含您向随堂助手提出的全部问题与解答',
-                      },
-                      {
-                        checked: includeTranscript,
-                        set: setIncludeTranscript,
-                        label: '四、分段精修逐字稿（含书签与批注）',
-                        hint: '按知识分段整理时间戳、讲话人、不懂点标记及批注',
-                      },
-                      {
-                        checked: includeStickyNotes,
-                        set: setIncludeStickyNotes,
-                        label: '五、课堂便签速记',
-                        hint: '汇总本堂课保存的纸色便签与时间锚点',
-                      },
-                    ] as const
-                  ).map((row) => (
-                    <label
-                      key={row.label}
-                      className="flex items-center justify-between gap-3 px-4 py-3.5 cursor-pointer active:bg-[#F8F9FA] transition-colors"
-                    >
-                      <div className="space-y-0.5 min-w-0">
-                        <div className="text-[15px] font-medium text-[#1F2329]">{row.label}</div>
-                        <div className="text-[14px] text-[#646A73] leading-snug">{row.hint}</div>
-                      </div>
-                      <input
-                        type="checkbox"
-                        checked={row.checked}
-                        onChange={(e) => row.set(e.target.checked)}
-                        className="w-5 h-5 accent-[#1456F0] rounded shrink-0 cursor-pointer"
-                      />
-                    </label>
-                  ))}
+                <div className="space-y-2">
+                  {SUBTITLE_FORMAT_OPTIONS.map((opt) => {
+                    const selected = exportFormat === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        data-export-format={opt.value}
+                        onClick={() => setExportFormat(opt.value)}
+                        className={`w-full rounded-2xl border p-3.5 text-left space-y-1 transition-all cursor-pointer ${
+                          selected
+                            ? 'border-[#1456F0] bg-[#EBF2FF]/70 ring-2 ring-[#1456F0]/15'
+                            : 'border-[#EAEDF1] bg-white active:bg-[#F8F9FA]'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[15px] font-semibold text-[#1F2329]">
+                            {opt.title}
+                          </span>
+                          <FileText
+                            className={`w-4 h-4 shrink-0 ${
+                              selected ? 'text-[#1456F0]' : 'text-[#8F959E]'
+                            }`}
+                          />
+                        </div>
+                        <p className="text-[14px] text-[#646A73] leading-snug">{opt.desc}</p>
+                      </button>
+                    );
+                  })}
                 </div>
               </section>
+
+              {isSubtitleFormat ? (
+                <div className="rounded-2xl border border-[#DCE4F7] bg-[#F5F8FF] p-4 text-[14px] text-[#4E5969] leading-relaxed">
+                  将按时间顺序导出本堂课全部逐字稿记录，保留精确毫秒级时间戳（起止时间）与讲话人标识，适用于剪映、Premiere、播放器外挂字幕或直接投喂给 AI 分析。
+                </div>
+              ) : (
+                <section className="space-y-2">
+                  <h3 className="text-[14px] font-medium text-[#646A73] px-1">
+                    勾选导出包含的内容模块
+                  </h3>
+                  <div className="rounded-2xl border border-[#EAEDF1] bg-white shadow-[0_1px_2px_rgba(31,35,41,0.03)] divide-y divide-[#F0F2F5] overflow-hidden">
+                    {(
+                      [
+                        {
+                          checked: includeStudyNote,
+                          set: setIncludeStudyNote,
+                          label: '一、全课精编笔记',
+                          hint: effectiveNote
+                            ? '已生成，将包含在文档首部'
+                            : '尚未生成（可切到「精编笔记」一键生成）',
+                        },
+                        {
+                          checked: includeHighlights,
+                          set: setIncludeHighlights,
+                          label: '二、核心术语与概念速查表',
+                          hint: '自动汇总各段落荧光笔标注的专业词汇与语境释义',
+                        },
+                        {
+                          checked: includeChat,
+                          set: setIncludeChat,
+                          label: '三、课堂问答精选记录',
+                          hint: '包含您向随堂助手提出的全部问题与解答',
+                        },
+                        {
+                          checked: includeTranscript,
+                          set: setIncludeTranscript,
+                          label: '四、分段精修逐字稿（含书签与批注）',
+                          hint: '按知识分段整理时间戳、讲话人、不懂点标记及批注',
+                        },
+                        {
+                          checked: includeStickyNotes,
+                          set: setIncludeStickyNotes,
+                          label: '五、课堂便签速记',
+                          hint: '汇总本堂课保存的纸色便签与时间锚点',
+                        },
+                      ] as const
+                    ).map((row) => (
+                      <label
+                        key={row.label}
+                        className="flex items-center justify-between gap-3 px-4 py-3.5 cursor-pointer active:bg-[#F8F9FA] transition-colors"
+                      >
+                        <div className="space-y-0.5 min-w-0">
+                          <div className="text-[15px] font-medium text-[#1F2329]">{row.label}</div>
+                          <div className="text-[14px] text-[#646A73] leading-snug">{row.hint}</div>
+                        </div>
+                        <input
+                          type="checkbox"
+                          checked={row.checked}
+                          onChange={(e) => row.set(e.target.checked)}
+                          className="w-5 h-5 accent-[#1456F0] rounded shrink-0 cursor-pointer"
+                        />
+                      </label>
+                    ))}
+                  </div>
+                </section>
+              )}
             </div>
           )}
             </div>
@@ -737,7 +811,7 @@ export const SessionNotesExportModal: React.FC = () => {
               ) : (
                 <>
                   <Download className="w-4 h-4 shrink-0" />
-                  <span>立即导出文档</span>
+                  <span>{isSubtitleFormat ? '立即导出时间戳记录' : '立即导出文档'}</span>
                 </>
               )}
             </button>
@@ -875,7 +949,7 @@ export const SessionNotesExportModal: React.FC = () => {
             </div>
           ) : tab === 'notes' ? (
             isGeneratingNote || effectiveNote?.contentMarkdown ? (
-              <div className="max-w-3xl mx-auto space-y-4">
+              <div className="max-w-3xl mx-auto space-y-4 select-text-force">
                 {(isGeneratingNote ? streamThinking : effectiveNote?.thinking) && (
                   <ThinkingDisclosure
                     thinking={isGeneratingNote ? streamThinking : effectiveNote?.thinking}
@@ -1034,32 +1108,15 @@ export const SessionNotesExportModal: React.FC = () => {
           ) : (
             <div className="max-w-2xl mx-auto space-y-6">
               <div className="space-y-3">
-                <h3 className="text-[15px] font-semibold text-[#1F2329]">选择导出文件格式</h3>
+                <h3 className="text-[15px] font-semibold text-[#1F2329]">笔记与文档格式</h3>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  {(
-                    [
-                      {
-                        value: 'markdown',
-                        title: 'Markdown (.md)',
-                        desc: '适配 Obsidian / Notion / Typora，保留公式与表格',
-                      },
-                      {
-                        value: 'docx',
-                        title: 'Word 文档 (.docx)',
-                        desc: '办公蓝标题与双栏术语表排版，适合打印与提交',
-                      },
-                      {
-                        value: 'txt',
-                        title: '纯文本 (.txt)',
-                        desc: '清爽无格式纯文本归档，兼容任意阅读器',
-                      },
-                    ] as const
-                  ).map((opt) => {
+                  {DOCUMENT_FORMAT_OPTIONS.map((opt) => {
                     const selected = exportFormat === opt.value;
                     return (
                       <button
                         key={opt.value}
                         type="button"
+                        data-export-format={opt.value}
                         onClick={() => setExportFormat(opt.value)}
                         className={`rounded-xl border p-4 text-left space-y-1.5 transition-all cursor-pointer ${
                           selected
@@ -1085,74 +1142,107 @@ export const SessionNotesExportModal: React.FC = () => {
               </div>
 
               <div className="space-y-3">
-                <h3 className="text-[15px] font-semibold text-[#1F2329]">勾选导出包含的内容模块</h3>
-                <div className="rounded-xl border border-[#DEE0E3] bg-[#F8F9FA] divide-y divide-[#ECEEF2]">
-                  {(
-                    [
-                      {
-                        checked: includeStudyNote,
-                        set: setIncludeStudyNote,
-                        label: '一、全课精编笔记',
-                        hint: effectiveNote
-                          ? '已生成，将包含在文档首部'
-                          : '尚未生成（可切到第一页签先一键生成）',
-                      },
-                      {
-                        checked: includeHighlights,
-                        set: setIncludeHighlights,
-                        label: '二、核心术语与概念速查表',
-                        hint: '自动汇总各段落荧光笔标注的专业词汇与语境释义',
-                      },
-                      {
-                        checked: includeChat,
-                        set: setIncludeChat,
-                        label: '三、课堂问答精选记录',
-                        hint: '包含您在左侧向随堂助手提出的全部问题与解答',
-                      },
-                      {
-                        checked: includeTranscript,
-                        set: setIncludeTranscript,
-                        label: '四、分段精修逐字稿（含书签与个人批注）',
-                        hint: '按知识分段整理时间戳、讲话人、重点/不懂点标记及批注',
-                      },
-                      {
-                        checked: includeStickyNotes,
-                        set: setIncludeStickyNotes,
-                        label: '五、课堂便签速记',
-                        hint: '汇总本堂课在便签篓中保存的纸色便签与时间锚点',
-                      },
-                    ] as const
-                  ).map((row) => (
-                    <label
-                      key={row.label}
-                      className="flex items-center justify-between gap-4 px-4 py-3.5 cursor-pointer hover:bg-white/70 transition-colors"
-                    >
-                      <div className="space-y-0.5">
-                        <div className="text-[15px] font-medium text-[#1F2329]">{row.label}</div>
-                        <div className="text-[14px] text-[#646A73]">{row.hint}</div>
-                      </div>
-                      <input
-                        type="checkbox"
-                        checked={row.checked}
-                        onChange={(e) => row.set(e.target.checked)}
-                        className="w-4 h-4 accent-[#1456F0] rounded cursor-pointer"
-                      />
-                    </label>
-                  ))}
+                <h3 className="text-[15px] font-semibold text-[#1F2329]">时间戳字幕与逐字稿</h3>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  {SUBTITLE_FORMAT_OPTIONS.map((opt) => {
+                    const selected = exportFormat === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        data-export-format={opt.value}
+                        onClick={() => setExportFormat(opt.value)}
+                        className={`rounded-xl border p-4 text-left space-y-1.5 transition-all cursor-pointer ${
+                          selected
+                            ? 'border-[#1456F0] bg-[#EBF2FF]/65 ring-2 ring-[#1456F0]/15'
+                            : 'border-[#DEE0E3] bg-white hover:border-[#3370FF]/60'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between">
+                          <span className="text-[15px] font-semibold text-[#1F2329]">
+                            {opt.title}
+                          </span>
+                          <FileText
+                            className={`w-4 h-4 ${
+                              selected ? 'text-[#1456F0]' : 'text-[#8F959E]'
+                            }`}
+                          />
+                        </div>
+                        <p className="text-[14px] text-[#646A73] leading-snug">{opt.desc}</p>
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
+
+              {isSubtitleFormat ? (
+                <div className="rounded-xl border border-[#DCE4F7] bg-[#F5F8FF] px-4 py-3.5 text-[14px] text-[#4E5969] leading-relaxed">
+                  将按时间顺序导出本堂课全部逐字稿记录，保留精确毫秒级时间戳（起止时间）与讲话人标识，适用于剪映、Premiere、播放器外挂字幕或直接投喂给 AI 分析。
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  <h3 className="text-[15px] font-semibold text-[#1F2329]">勾选导出包含的内容模块</h3>
+                  <div className="rounded-xl border border-[#DEE0E3] bg-[#F8F9FA] divide-y divide-[#ECEEF2]">
+                    {(
+                      [
+                        {
+                          checked: includeStudyNote,
+                          set: setIncludeStudyNote,
+                          label: '一、全课精编笔记',
+                          hint: effectiveNote
+                            ? '已生成，将包含在文档首部'
+                            : '尚未生成（可切到第一页签先一键生成）',
+                        },
+                        {
+                          checked: includeHighlights,
+                          set: setIncludeHighlights,
+                          label: '二、核心术语与概念速查表',
+                          hint: '自动汇总各段落荧光笔标注的专业词汇与语境释义',
+                        },
+                        {
+                          checked: includeChat,
+                          set: setIncludeChat,
+                          label: '三、课堂问答精选记录',
+                          hint: '包含您在左侧向随堂助手提出的全部问题与解答',
+                        },
+                        {
+                          checked: includeTranscript,
+                          set: setIncludeTranscript,
+                          label: '四、分段精修逐字稿（含书签与个人批注）',
+                          hint: '按知识分段整理时间戳、讲话人、重点/不懂点标记及批注',
+                        },
+                        {
+                          checked: includeStickyNotes,
+                          set: setIncludeStickyNotes,
+                          label: '五、课堂便签速记',
+                          hint: '汇总本堂课在便签篓中保存的纸色便签与时间锚点',
+                        },
+                      ] as const
+                    ).map((row) => (
+                      <label
+                        key={row.label}
+                        className="flex items-center justify-between gap-4 px-4 py-3.5 cursor-pointer hover:bg-white/70 transition-colors"
+                      >
+                        <div className="space-y-0.5">
+                          <div className="text-[15px] font-medium text-[#1F2329]">{row.label}</div>
+                          <div className="text-[14px] text-[#646A73]">{row.hint}</div>
+                        </div>
+                        <input
+                          type="checkbox"
+                          checked={row.checked}
+                          onChange={(e) => row.set(e.target.checked)}
+                          className="w-4 h-4 accent-[#1456F0] rounded cursor-pointer"
+                        />
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               <div className="flex justify-end pt-2">
                 <button
                   type="button"
-                  disabled={
-                    isExporting ||
-                    (!includeStudyNote &&
-                      !includeHighlights &&
-                      !includeChat &&
-                      !includeTranscript &&
-                      !includeStickyNotes)
-                  }
+                  disabled={isExporting || !canExportAny}
                   onClick={() => void handleExport()}
                   className="min-h-11 py-2 px-6 w-full sm:w-auto rounded-xl bg-[#1456F0] hover:bg-[#3370FF] disabled:opacity-50 text-white text-[15px] font-medium inline-flex items-center justify-center gap-2 whitespace-nowrap transition-colors cursor-pointer"
                 >
@@ -1164,7 +1254,7 @@ export const SessionNotesExportModal: React.FC = () => {
                   ) : (
                     <>
                       <Download className="w-4 h-4" />
-                      <span>立即导出文档</span>
+                      <span>{isSubtitleFormat ? '立即导出时间戳记录' : '立即导出文档'}</span>
                     </>
                   )}
                 </button>

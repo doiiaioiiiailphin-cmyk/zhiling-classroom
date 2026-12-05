@@ -272,7 +272,7 @@ class GeneratedFlashcards(WireModel):
 
 
 class SessionExportRequest(WireModel):
-    format: Literal["markdown", "docx", "txt", "anki"]
+    format: Literal["markdown", "docx", "txt", "anki", "srt", "vtt", "lrc"]
     include_study_note: bool = True
     include_highlights: bool = True
     include_chat: bool = True
@@ -534,7 +534,7 @@ class AppSettings(WireModel):
     qa_sandbox: QaSandboxSettings = Field(default_factory=QaSandboxSettings)
     enable_vad_auto_pause: bool
     auto_save_session: bool
-    default_export_format: Literal["markdown", "docx", "txt"]
+    default_export_format: Literal["markdown", "docx", "txt", "srt", "vtt", "lrc"]
 
 
 class Aec3AddonStatus(WireModel):
