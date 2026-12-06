@@ -76,10 +76,17 @@
   cursor: auto;
 }
 
-/* 无边框桌面端主窗口与实时字幕小窗：根画布完全透明，以呈现抗锯齿 16px 自定义圆角与桌面歌词穿透效果 */
+/* Windows 主窗口走原生 DWM 硬件圆角（不透底）；macOS 主窗口与独立实时字幕小窗保持逐像素透明画布 */
 html.desktop-shell-mode,
 html.desktop-shell-mode body,
-html.desktop-shell-mode #root,
+html.desktop-shell-mode #root {
+  background-color: var(--bg-canvas);
+  overflow: hidden;
+}
+
+html.desktop-shell-macos,
+html.desktop-shell-macos body,
+html.desktop-shell-macos #root,
 html.mini-overlay-mode,
 html.mini-overlay-mode body,
 html.mini-overlay-mode #root {

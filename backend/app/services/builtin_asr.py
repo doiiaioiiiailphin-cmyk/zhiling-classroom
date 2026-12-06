@@ -49,7 +49,7 @@ MANIFEST_FILENAME = "models_manifest.json"
 MODEL_EXPECTED_BYTES = 239_233_841
 MODEL_SHA256 = "c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51"
 TOKENS_SHA256 = "f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc"
-CHUNK_BYTES = 131_072
+CHUNK_BYTES = 524_288
 CHUNK_TIMEOUT_SECONDS = 30.0
 PROGRESS_INTERVAL_SECONDS = 0.12
 
@@ -76,10 +76,11 @@ class LocalAsrModelSpec:
     tags: tuple[str, ...]
     dirname: str
     expected_bytes: int
-    package_format: str  # "sensevoice_pair" | "tar_bz2" | "single_onnx"
+    package_format: str  # "sensevoice_pair" | "tar_bz2" | "single_onnx" | "file_bundle"
     mirrors: tuple[str, ...]
     supports_hotwords: bool = False
     single_filename: str = ""
+    bundle_files: tuple[str, ...] = ()
 
 
 LOCAL_ASR_MODELS: tuple[LocalAsrModelSpec, ...] = (
@@ -108,9 +109,20 @@ LOCAL_ASR_MODELS: tuple[LocalAsrModelSpec, ...] = (
         description="通义千问 0.6B 语音大模型，中英混读与学术术语准确率显著提升，支持动态热词注入。",
         tags=("旗舰精度", "原生热词", "中英学术推荐"),
         dirname="qwen3-asr-0.6b-int8",
-        expected_bytes=878_702_423,
-        package_format="tar_bz2",
+        expected_bytes=987_015_347,
+        package_format="file_bundle",
+        bundle_files=(
+            "conv_frontend.onnx",
+            "encoder.int8.onnx",
+            "decoder.int8.onnx",
+            "tokenizer/merges.txt",
+            "tokenizer/tokenizer_config.json",
+            "tokenizer/vocab.json",
+        ),
         mirrors=(
+            "https://www.modelscope.cn/models/jkman2023/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25/resolve/master",
+            "https://www.modelscope.cn/models/bujidc/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25/resolve/master",
+            "https://www.modelscope.cn/models/fjqz177/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25/resolve/master",
             "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25.tar.bz2",
             "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25.tar.bz2",
         ),
@@ -126,10 +138,11 @@ LOCAL_ASR_MODELS: tuple[LocalAsrModelSpec, ...] = (
         description="阿里通义实验室语音大模型，针对课堂嘈杂环境、口音与方言优化，支持前文热词偏置。",
         tags=("强抗噪", "原生热词", "方言优化"),
         dirname="funasr-nano-2512-int8",
-        expected_bytes=841_730_611,
+        expected_bytes=750_635_863,
         package_format="tar_bz2",
         mirrors=(
             "https://www.modelscope.cn/models/csukuangfj/asr-models/resolve/master/sherpa-onnx-funasr-nano-int8-2025-12-30.tar.bz2",
+            "https://www.modelscope.cn/models/ZhaoChaoqun/sherpa-onnx-asr-models/resolve/master/sherpa-onnx-funasr-nano-int8-2025-12-30.tar.bz2",
             "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-funasr-nano-int8-2025-12-30.tar.bz2",
             "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-funasr-nano-int8-2025-12-30.tar.bz2",
         ),
@@ -171,6 +184,9 @@ LOCAL_ENHANCEMENT_ADDONS: tuple[LocalAsrModelSpec, ...] = (
         package_format="single_onnx",
         single_filename="silero_vad.onnx",
         mirrors=(
+            "https://www.modelscope.cn/models/liaowenbin/silero_vad/resolve/master/silero_vad.onnx",
+            "https://www.modelscope.cn/models/jkman2023/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25/resolve/master/silero_vad.onnx",
+            "https://www.modelscope.cn/models/bujidc/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25/resolve/master/silero_vad.onnx",
             "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx",
             "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx",
         ),
@@ -185,10 +201,12 @@ LOCAL_ENHANCEMENT_ADDONS: tuple[LocalAsrModelSpec, ...] = (
         description="本地实时声纹聚类识别，区分师生及不同发言人并对接课堂发言人列表（约 38 MB）。",
         tags=("离线声纹", "说话人区分"),
         dirname="speaker-3dspeaker",
-        expected_bytes=39_593_762,
+        expected_bytes=39_593_761,
         package_format="single_onnx",
         single_filename="3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx",
         mirrors=(
+            "https://www.modelscope.cn/models/liaowenbin/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k/resolve/master/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx",
+            "https://www.modelscope.cn/models/RanK37/ParrotMeet-3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx/resolve/master/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx",
             "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx",
             "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx",
         ),
@@ -1059,9 +1077,79 @@ class BuiltinAsrRuntime:
             part_file = dest_dir / f"{archive_or_onnx.name}.part"
             last_error: Exception | None = None
             downloaded_ok = False
+            downloaded_format = spec.package_format
             final_total = spec.expected_bytes
 
             for url in self._spec_mirrors(spec):
+                is_bundle = bool(spec.bundle_files) and not url.endswith(".tar.bz2")
+                if is_bundle:
+                    bundle_parts: list[tuple[Path, Path]] = []
+                    try:
+                        bytes_got = 0
+                        expected_total = max(1, spec.expected_bytes)
+                        last_emit = 0.0
+                        last_percent = -1
+                        timeout = httpx.Timeout(
+                            connect=20.0, read=CHUNK_TIMEOUT_SECONDS, write=20.0, pool=20.0
+                        )
+                        base_url = url.rstrip("/")
+                        for rel_path in spec.bundle_files:
+                            target_path = (dest_dir / rel_path).resolve()
+                            if not target_path.is_relative_to(dest_dir.resolve()):
+                                raise ValueError(f"Unsafe bundle file path: {rel_path}")
+                            target_path.parent.mkdir(parents=True, exist_ok=True)
+                            part_path = target_path.with_name(f"{target_path.name}.part")
+                            part_path.unlink(missing_ok=True)
+                            bundle_parts.append((part_path, target_path))
+                            file_bytes = 0
+                            async with client.stream(
+                                "GET",
+                                f"{base_url}/{rel_path}",
+                                follow_redirects=True,
+                                timeout=timeout,
+                            ) as response:
+                                response.raise_for_status()
+                                content_length = response.headers.get("content-length")
+                                with part_path.open("wb") as fh:
+                                    async for chunk in response.aiter_bytes(CHUNK_BYTES):
+                                        if not chunk:
+                                            continue
+                                        fh.write(chunk)
+                                        file_bytes += len(chunk)
+                                        bytes_got += len(chunk)
+                                        expected_total = max(expected_total, bytes_got)
+                                        percent = min(98, int(bytes_got * 100 / expected_total))
+                                        now = time.monotonic()
+                                        if (now - last_emit) >= PROGRESS_INTERVAL_SECONDS or percent > last_percent:
+                                            last_emit = now
+                                            last_percent = percent
+                                            yield {
+                                                "type": "progress",
+                                                "stage": "downloading",
+                                                "downloadedBytes": bytes_got,
+                                                "totalBytes": expected_total,
+                                                "percent": percent,
+                                            }
+                            if file_bytes <= 0:
+                                raise ValueError(f"downloaded bundle file is empty: {rel_path}")
+                            if content_length and content_length.isdigit() and file_bytes != int(content_length):
+                                raise ValueError(
+                                    f"incomplete bundle file {rel_path}: got {file_bytes}, expected {content_length}"
+                                )
+                        for part_path, target_path in bundle_parts:
+                            part_path.replace(target_path)
+                        final_total = bytes_got
+                        downloaded_format = "file_bundle"
+                        downloaded_ok = True
+                        logger.info("Downloaded %s bundle (%d bytes) from %s", model_id, bytes_got, url)
+                        break
+                    except (httpx.HTTPError, TimeoutError, OSError, ValueError) as exc:
+                        last_error = exc
+                        logger.warning("%s bundle download failed from %s: %s", model_id, url, exc)
+                        for part_path, _target_path in bundle_parts:
+                            part_path.unlink(missing_ok=True)
+                    continue
+
                 part_file.unlink(missing_ok=True)
                 try:
                     bytes_got = 0
@@ -1099,6 +1187,7 @@ class BuiltinAsrRuntime:
                             f"incomplete download: got {bytes_got}, expected {content_length}"
                         )
                     final_total = bytes_got
+                    downloaded_format = "tar_bz2" if url.endswith(".tar.bz2") else spec.package_format
                     downloaded_ok = True
                     logger.info("Downloaded %s (%d bytes) from %s", model_id, bytes_got, url)
                     break
@@ -1123,14 +1212,14 @@ class BuiltinAsrRuntime:
             }
 
             try:
-                if spec.package_format == "tar_bz2":
+                if downloaded_format == "tar_bz2":
                     part_file.replace(archive_or_onnx)
                     await asyncio.to_thread(_safe_extract_tar_bz2, archive_or_onnx, dest_dir)
                     archive_or_onnx.unlink(missing_ok=True)
-                else:
+                elif downloaded_format != "file_bundle":
                     part_file.replace(archive_or_onnx)
                 if not _resolve_spec_files(spec, dest_dir):
-                    raise ValueError("extracted archive missing required ONNX/tokenizer files")
+                    raise ValueError("downloaded files missing required ONNX/tokenizer files")
             except Exception as exc:
                 part_file.unlink(missing_ok=True)
                 archive_or_onnx.unlink(missing_ok=True)

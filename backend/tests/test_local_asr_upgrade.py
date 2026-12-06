@@ -16,7 +16,10 @@ from backend.app.main import create_app
 from backend.app.providers.asr.base import Recognition
 from backend.app.providers.asr.builtin_shell import BuiltinFreeAsrAdapter
 from backend.app.services.builtin_asr import (
+    ALL_LOCAL_SPECS,
     BuiltinAsrRuntime,
+    LOCAL_ASR_MODELS,
+    LOCAL_ENHANCEMENT_ADDONS,
     LocalSpeakerTracker,
     is_local_asr_provider,
     list_storage_drives,
@@ -326,6 +329,63 @@ class LocalAsrUpgradeTests(unittest.TestCase):
             self.assertTrue(any("反向传播算法" in t for t in all_texts), f"Expected refined term in {all_texts}")
             self.assertIn("反向传播", hotwords)
             self.assertIn("模型部署", hotwords)
+
+    def test_all_modelscope_primary_sources_and_bundle_fallback(self):
+        self.assertEqual(len(LOCAL_ASR_MODELS), 4)
+        self.assertEqual(len(LOCAL_ENHANCEMENT_ADDONS), 2)
+        for spec in ALL_LOCAL_SPECS.values():
+            self.assertTrue(
+                spec.mirrors and spec.mirrors[0].startswith("https://www.modelscope.cn/"),
+                f"{spec.id} primary mirror is not ModelScope: {spec.mirrors}",
+            )
+
+        archive_bytes = _make_qwen3_tar_bz2()
+        tar_dest_dir = Path(self.tmp.name) / "TarFallbackDrive" / "ZhilingModels"
+        attempted_urls: list[str] = []
+
+        def fallback_handler(request: httpx.Request):
+            url_str = str(request.url)
+            attempted_urls.append(url_str)
+            if not url_str.endswith(".tar.bz2"):
+                return httpx.Response(503, text="mirror busy")
+            return httpx.Response(
+                200,
+                content=archive_bytes,
+                headers={"content-length": str(len(archive_bytes))},
+            )
+
+        app = create_app(
+            self.root,
+            http_transport=httpx.MockTransport(fallback_handler),
+            enable_os_hotkeys=False,
+        )
+
+        class FakeRecognizer:
+            pass
+
+        fake_sherpa = types.SimpleNamespace(
+            OfflineRecognizer=types.SimpleNamespace(
+                from_qwen3_asr=lambda **kwargs: FakeRecognizer(),
+            )
+        )
+
+        with (
+            TestClient(app, base_url="http://localhost") as client,
+            patch.dict(sys.modules, {"sherpa_onnx": fake_sherpa}),
+            patch("backend.app.services.builtin_asr._sherpa_available", return_value=True),
+        ):
+            resp = client.post(
+                "/api/v1/addons/builtin-free-asr/models/qwen3-asr-0.6b-int8/download/stream",
+                json={"confirmed": True, "targetBaseDir": str(tar_dest_dir)},
+            )
+            self.assertEqual(resp.status_code, 200)
+            self.assertTrue(any("modelscope.cn" in u for u in attempted_urls))
+            self.assertTrue(any(u.endswith(".tar.bz2") for u in attempted_urls))
+            self.assertTrue((tar_dest_dir / "qwen3-asr-0.6b-int8" / "conv_frontend.onnx").is_file())
+            self.assertTrue((tar_dest_dir / "qwen3-asr-0.6b-int8" / "encoder.int8.onnx").is_file())
+            self.assertTrue((tar_dest_dir / "qwen3-asr-0.6b-int8" / "decoder.int8.onnx").is_file())
+            self.assertTrue((tar_dest_dir / "qwen3-asr-0.6b-int8" / "vocab.json").is_file())
+            self.assertTrue((tar_dest_dir / "qwen3-asr-0.6b-int8" / ".ready").is_file())
 
 
 if __name__ == "__main__":

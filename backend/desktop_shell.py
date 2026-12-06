@@ -677,6 +677,8 @@ if sys.platform == "win32":
     _shell32.SHAppBarMessage.argtypes = [wintypes.DWORD, ctypes.POINTER(_APPBARDATA)]
     _shell32.SHAppBarMessage.restype = ctypes.c_size_t
 
+    _MAIN_BG_BRUSH = _g32.CreateSolidBrush(0x00F7F6F5) or _g32.GetStockObject(0)  # BGR for #F5F6F7
+
 
 def _apply_dwm_alpha_and_frameless(hwnd: int) -> None:
     """
@@ -740,10 +742,10 @@ def _apply_dwm_alpha_and_frameless(hwnd: int) -> None:
 
 def _apply_win32_main_native_frameless(hwnd: int) -> bool:
     """
-    为主窗口启用 Windows 原生无边框 DWM 窗口语义（系统缩放/最大化/最小化/关闭动画）+ 逐像素真透明 16px 大圆角：
-    1. 挂接 WndProc（WM_NCCALCSIZE / WM_GETMINMAXINFO / WM_NCACTIVATE / WM_NCPAINT / ARGB=0 WM_ERASEBKGND & WM_PAINT）；
+    为主窗口启用 Windows 11 原生无边框 DWM 窗口语义与原生硬件抗锯齿圆角：
+    1. 挂接 WndProc（WM_NCCALCSIZE / WM_GETMINMAXINFO / WM_NCACTIVATE / WM_NCPAINT / #F5F6F7 实体底色画刷）；
     2. 保留 WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX 并触发 SWP_FRAMECHANGED；
-    3. 开启 DWMWA_TRANSITIONS_FORCEDISABLED=0 + DwmExtendFrameIntoClientArea(-1) + DwmEnableBlurBehindWindow + DWMWCP_DONOTROUND(1)/去1px系统边框，让前端 16px 抗锯齿圆角与 Win11 原生动画并存。
+    3. 开启 DWMWA_TRANSITIONS_FORCEDISABLED=0 + DwmExtendFrameIntoClientArea(0,0,0,1) + DWMWCP_ROUND(2) 原生圆角与 #CFD4DC 细边框，彻底消除透明毛玻璃假圆角三角。
     """
     if sys.platform != "win32" or not hwnd:
         return False
@@ -751,7 +753,7 @@ def _apply_win32_main_native_frameless(hwnd: int) -> bool:
         h_wnd = wintypes.HWND(hwnd)
 
         if hwnd not in _HOOKED_WNDPROCS:
-            black_brush = _g32.GetStockObject(4)  # BLACK_BRUSH -> ARGB 0x00000000 (Alpha=0 供 16px 透明圆角穿透)
+            bg_brush = _MAIN_BG_BRUSH or _g32.GetStockObject(0)  # #F5F6F7 solid brush
             orig_proc = _u32.GetWindowLongPtrW(h_wnd, -4)  # GWLP_WNDPROC
             if orig_proc:
                 def _main_wndproc(h, msg, wp, lp):
@@ -818,13 +820,13 @@ def _apply_win32_main_native_frameless(hwnd: int) -> bool:
                     if msg == 0x0014:  # WM_ERASEBKGND
                         rc = wintypes.RECT()
                         _u32.GetClientRect(h, ctypes.byref(rc))
-                        _u32.FillRect(wintypes.HDC(wp), ctypes.byref(rc), black_brush)
+                        _u32.FillRect(wintypes.HDC(wp), ctypes.byref(rc), bg_brush)
                         return 1
 
                     if msg == 0x000F:  # WM_PAINT
                         ps = _PAINTSTRUCT()
                         hdc = _u32.BeginPaint(h, ctypes.byref(ps))
-                        _u32.FillRect(hdc, ctypes.byref(ps.rcPaint), black_brush)
+                        _u32.FillRect(hdc, ctypes.byref(ps.rcPaint), bg_brush)
                         _u32.EndPaint(h, ctypes.byref(ps))
                         return 0
 
@@ -865,16 +867,8 @@ def _apply_win32_main_native_frameless(hwnd: int) -> bool:
             0x0020 | 0x0002 | 0x0001 | 0x0004 | 0x0010,
         )
 
-        margins = _MARGINS(-1, -1, -1, -1)
+        margins = _MARGINS(0, 0, 0, 1)
         _dwm.DwmExtendFrameIntoClientArea(h_wnd, ctypes.byref(margins))
-
-        empty_rgn = _g32.CreateRectRgn(0, 0, -1, -1)
-        try:
-            bb = _DWM_BLURBEHIND(0x00000003, True, empty_rgn, False)
-            _dwm.DwmEnableBlurBehindWindow(h_wnd, ctypes.byref(bb))
-        finally:
-            if empty_rgn:
-                _g32.DeleteObject(empty_rgn)
 
         # 2=DWMWA_NCRENDERING_POLICY (DWMNCRP_ENABLED=2), 3=DWMWA_TRANSITIONS_FORCEDISABLED (0=启用原生动画)
         attrs: list[tuple[int, int]] = [(2, 2), (3, 0)]
@@ -883,9 +877,8 @@ def _apply_win32_main_native_frameless(hwnd: int) -> bool:
         except Exception:
             win_build = 0
         if win_build >= 22000:
-            # Windows 11: 33=DWMWCP_DONOTROUND(1) 关闭系统仅 8px 裁切、34=DWMWA_COLOR_NONE(0xFFFFFFFE) 去 1px 矩形边框、38=DWMSBT_NONE(1)
-            # 由前端 rounded-[16px] 与透明外框呈现与 macOS 一致的 16px 抗锯齿大圆角
-            attrs.extend([(33, 1), (34, 0xFFFFFFFE), (38, 1)])
+            # Windows 11: 33=DWMWCP_ROUND(2) 开启系统原生硬件抗锯齿圆角、34=DWMWA_BORDER_COLOR (BGR #CFD4DC)
+            attrs.extend([(33, 2), (34, 0x00DCD4CF)])
         for attr, val in attrs:
             c_val = ctypes.c_uint32(val)
             _dwm.DwmSetWindowAttribute(
@@ -1291,7 +1284,7 @@ def main() -> None:
                 hwnd = int(native.Handle.ToInt32())
                 if is_main:
                     diag["nativeFrameless"] = _apply_win32_main_native_frameless(hwnd)
-                    diag["alphaComposited"] = bool(diag["nativeFrameless"])
+                    diag["alphaComposited"] = False
                     diag["dwmTransitionsEnabled"] = True
                     cur_style = int(_u32.GetWindowLongPtrW(wintypes.HWND(hwnd), -16) or 0)
                     req_mask = 0x00C00000 | 0x00080000 | 0x00040000 | 0x00020000 | 0x00010000
@@ -2022,7 +2015,7 @@ def main() -> None:
         height=880,
         min_size=(1024, 680),
         frameless=True,
-        transparent=True,
+        transparent=(sys.platform == "darwin"),
         background_color="#F5F6F7",
         shadow=True,
         easy_drag=False,
@@ -2134,12 +2127,10 @@ def main() -> None:
             platform_main_ok = (
                 (
                     diag.get("nativeFrameless") is True
-                    and diag.get("alphaComposited") is True
                     and diag.get("dwmTransitionsEnabled") is True
                     and diag.get("win32StyleOk") is True
                     and isinstance(ui_probe, dict)
-                    and ui_probe.get("bodyBg") == "rgba(0, 0, 0, 0)"
-                    and ui_probe.get("borderRadius") == "16px"
+                    and ui_probe.get("borderRadius") == "0px"
                 )
                 if sys.platform == "win32"
                 else (

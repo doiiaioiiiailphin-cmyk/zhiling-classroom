@@ -25,6 +25,7 @@ import {
   isAndroidPlatform,
   isDesktopShell,
   isInteractiveDragBlocker,
+  isMacPlatform,
   useViewportLayout,
 } from './utils/desktopBridge';
 
@@ -34,6 +35,9 @@ const IS_MINI_OVERLAY_MODE =
 
 if (typeof document !== 'undefined' && isDesktopShell() && !IS_MINI_OVERLAY_MODE) {
   document.documentElement.classList.add('desktop-shell-mode');
+  if (isMacPlatform()) {
+    document.documentElement.classList.add('desktop-shell-macos');
+  }
 }
 
 function buildOverlaySnapshot(): OverlaySyncSnapshot {
@@ -86,6 +90,7 @@ export const App: React.FC = () => {
   const checkForAppUpdates = useAppStore((s) => s.checkForAppUpdates);
 
   const [inDesktopShell, setInDesktopShell] = useState<boolean>(() => isDesktopShell());
+  const isMacDesktop = isMacPlatform();
   const [previewOverlaySnap, setPreviewOverlaySnap] = useState<OverlaySyncSnapshot>(() =>
     buildOverlaySnapshot()
   );
@@ -144,6 +149,9 @@ export const App: React.FC = () => {
     const syncFromBridge = async () => {
       if (isDesktopShell()) {
         document.documentElement.classList.add('desktop-shell-mode');
+        if (isMacPlatform()) {
+          document.documentElement.classList.add('desktop-shell-macos');
+        }
         setInDesktopShell(true);
       }
       const bridge = getDesktopBridge();
@@ -482,9 +490,9 @@ export const App: React.FC = () => {
       className={`h-screen w-screen overflow-hidden ${
         isAndroid
           ? 'p-0 bg-white'
-          : windowMaximized
-            ? 'p-0 bg-transparent'
-            : inDesktopShell
+          : inDesktopShell && !isMacDesktop
+            ? 'p-0 bg-[#F5F6F7]'
+            : windowMaximized || inDesktopShell
               ? 'p-0 bg-transparent'
               : 'p-2 bg-[#E3E6EC]'
       }`}
@@ -495,7 +503,7 @@ export const App: React.FC = () => {
 
       <div
         className={`h-full w-full overflow-hidden flex flex-col bg-[#F5F6F7] ${
-          isAndroid || windowMaximized
+          isAndroid || windowMaximized || (inDesktopShell && !isMacDesktop)
             ? 'rounded-none border-0'
             : inDesktopShell
               ? 'rounded-[16px] border border-[#CFD4DC]'

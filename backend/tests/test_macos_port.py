@@ -620,11 +620,16 @@ class MacOSPortTests(unittest.TestCase):
             "0x0112, 0xF120",  # SC_RESTORE
             "0x0112, 0xF020",  # SC_MINIMIZE
             "0x0112, 0xF060",  # SC_CLOSE
-            "transparent=True",
-            "(33, 1)",  # DWMWCP_DONOTROUND -> allow crisp 16px CSS rounded corners
-            "(34, 0xFFFFFFFE)",  # DWMWA_COLOR_NONE -> strip rectangular 1px border
+            'transparent=(sys.platform == "darwin")',
+            "_MARGINS(0, 0, 0, 1)",
+            "(33, 2)",  # DWMWCP_ROUND -> native Win11 hardware rounded corners
+            "(34, 0x00DCD4CF)",  # DWMWA_BORDER_COLOR -> subtle #CFD4DC native border
         ):
             self.assertIn(required, shell_src)
+        main_frameless_section = shell_src.split("def _apply_win32_main_native_frameless", 1)[1].split(
+            "def _get_monitor_work_area", 1
+        )[0]
+        self.assertNotIn("DwmEnableBlurBehindWindow", main_frameless_section)
         for forbidden in (
             "_animate_window_rect",
             "commit_maximize_rect",
