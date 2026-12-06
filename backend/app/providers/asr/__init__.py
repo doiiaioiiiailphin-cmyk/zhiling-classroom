@@ -5,6 +5,7 @@ import httpx
 
 from ...errors import AppError
 from ...schemas import ASRModelsRequest, ASRProvider, AppSettings
+from ...services.builtin_asr import resolve_local_model_id
 from ..http import UpstreamRejected, change_scheme, endpoint, invalid_response, request_json, require_key, route
 from ..llm import unique_ids
 from .base import ASRStreamAdapter, Recognition, asr_error
@@ -61,7 +62,8 @@ def build_adapter(
 ) -> ASRStreamAdapter:
     protocol = config.protocol
     if protocol == "builtin-free-asr":
-        return BuiltinFreeAsrAdapter(options, runtime=builtin_asr)
+        model_id = resolve_local_model_id(config.provider_id, config.selected_model_id)
+        return BuiltinFreeAsrAdapter(options, runtime=builtin_asr, model_id=model_id)
 
     key = require_key(config.api_key, optional=protocol == "custom-asr")
     model = config.selected_model_id.strip()
@@ -148,7 +150,9 @@ async def list_asr_models(
 ) -> list[str]:
     protocol = config.protocol
     if protocol == "builtin-free-asr":
-        return ["sensevoice-small-int8"]
+        if config.provider_id == "builtin-free-asr":
+            return ["sensevoice-small-int8"]
+        return [resolve_local_model_id(config.provider_id)]
     key = require_key(config.api_key, optional=protocol == "custom-asr")
     base = endpoint(config.base_url, {"http", "https", "wss", "ws"})
     http_base = change_scheme(base, websocket=False)

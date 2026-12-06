@@ -131,6 +131,21 @@ export const LLM_PROVIDER_PRESETS: LlmProviderPreset[] = [
   },
 ];
 
+export const LOCAL_ASR_PROVIDER_MODEL_MAP: Record<string, string> = {
+  'builtin-free-asr': 'sense-voice-small-int8',
+  'local-qwen3-asr': 'qwen3-asr-0.6b-int8',
+  'local-funasr-nano': 'funasr-nano-2512-int8',
+  'local-firered-asr2': 'fire-red-asr2-ctc-int8',
+};
+
+export function isLocalAsrProvider(providerId: string): boolean {
+  return providerId in LOCAL_ASR_PROVIDER_MODEL_MAP;
+}
+
+export function resolveLocalAsrModelId(providerId: string): string {
+  return LOCAL_ASR_PROVIDER_MODEL_MAP[providerId] ?? 'sense-voice-small-int8';
+}
+
 export const ASR_PROVIDER_PRESETS: AsrProviderPreset[] = [
   {
     id: 'builtin-free-asr',
@@ -139,6 +154,30 @@ export const ASR_PROVIDER_PRESETS: AsrProviderPreset[] = [
     defaultBaseUrl: 'local://sensevoice',
     isLocalFree: true,
     defaultModels: ['sensevoice-small-int8'],
+  },
+  {
+    id: 'local-qwen3-asr',
+    name: 'Qwen3-ASR 0.6B（本地旗舰）',
+    protocol: 'builtin-free-asr',
+    defaultBaseUrl: 'local://qwen3-asr',
+    isLocalFree: true,
+    defaultModels: ['qwen3-asr-0.6b-int8'],
+  },
+  {
+    id: 'local-funasr-nano',
+    name: 'Fun-ASR-Nano（本地抗噪/方言）',
+    protocol: 'builtin-free-asr',
+    defaultBaseUrl: 'local://funasr-nano',
+    isLocalFree: true,
+    defaultModels: ['funasr-nano-2512-int8'],
+  },
+  {
+    id: 'local-firered-asr2',
+    name: 'FireRedASR2-CTC（本地高速）',
+    protocol: 'builtin-free-asr',
+    defaultBaseUrl: 'local://firered-asr2',
+    isLocalFree: true,
+    defaultModels: ['fire-red-asr2-ctc-int8'],
   },
   {
     id: 'openai-audio',

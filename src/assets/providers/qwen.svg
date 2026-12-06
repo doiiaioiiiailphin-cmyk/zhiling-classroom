@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <defs>
+    <linearGradient id="qwen_grad" x1="3" y1="3" x2="21" y2="21" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#615CED"/>
+      <stop offset="100%" stop-color="#4F46E5"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="20" height="20" rx="5.5" fill="url(#qwen_grad)"/>
+  <path d="M12 5.4L13.75 9.85L18.2 11.6L13.75 13.35L12 17.8L10.25 13.35L5.8 11.6L10.25 9.85L12 5.4Z" fill="white"/>
+  <circle cx="17.2" cy="6.8" r="1.35" fill="#C7D2FE"/>
+</svg>

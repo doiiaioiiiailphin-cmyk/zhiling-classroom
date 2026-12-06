@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <defs>
+    <linearGradient id="firered_grad" x1="3" y1="2" x2="21" y2="22" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF2E4D"/>
+      <stop offset="100%" stop-color="#E11D48"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="20" height="20" rx="5.5" fill="url(#firered_grad)"/>
+  <path d="M12.6 5.6C12.6 8.1 15.6 9.5 15.6 12.6C15.6 15.1 13.7 17 11.4 17C9.1 17 7.5 15.3 7.5 13.1C7.5 11.2 8.7 9.9 9.7 9.2C9.5 10.6 10.3 11.5 11.1 11.5C12.2 11.5 12.6 10.2 11.9 8.7C11.4 7.7 11.7 6.3 12.6 5.6Z" fill="white"/>
+  <circle cx="15.8" cy="7.2" r="1.25" fill="#FFE4E6"/>
+</svg>

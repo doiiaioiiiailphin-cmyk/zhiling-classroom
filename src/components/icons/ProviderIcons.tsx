@@ -18,6 +18,9 @@ import tencentAsrLogo from '../../assets/providers/tencent-asr.svg';
 import deepgramLogo from '../../assets/providers/deepgram.svg';
 import assemblyaiLogo from '../../assets/providers/assemblyai.svg';
 import elevenlabsLogo from '../../assets/providers/elevenlabs.svg';
+import qwenLogo from '../../assets/providers/qwen.svg';
+import funasrLogo from '../../assets/providers/funasr.svg';
+import fireredLogo from '../../assets/providers/firered.svg';
 
 interface IconProps {
   className?: string;
@@ -64,6 +67,12 @@ const PROVIDER_LOGO_MAP: Record<string, string> = {
   deepgram: deepgramLogo,
   assemblyai: assemblyaiLogo,
   elevenlabs: elevenlabsLogo,
+  'builtin-free-asr': funasrLogo,
+  'local-funasr-nano': funasrLogo,
+  'local-qwen3-asr': qwenLogo,
+  'local-firered-asr2': fireredLogo,
+  'addon-silero-vad': funasrLogo,
+  'addon-speaker-3dspeaker': funasrLogo,
 };
 
 /**
@@ -74,20 +83,6 @@ export const ProviderIcon: React.FC<{ providerId: string; className?: string }> 
   className = 'w-7 h-7',
 }) => {
   const logoSrc = PROVIDER_LOGO_MAP[providerId];
-
-  if (providerId === 'builtin-free-asr') {
-    return (
-      <svg viewBox="0 0 24 24" fill="none" className={className} aria-hidden="true">
-        <rect x="2.5" y="2.5" width="19" height="19" rx="5.5" fill="#EBF2FF" stroke="#3370FF" strokeWidth="1.5" />
-        <path
-          d="M7.5 11V13M10.5 8.5V15.5M13.5 7V17M16.5 10V14"
-          stroke="#1456F0"
-          strokeWidth="2"
-          strokeLinecap="round"
-        />
-      </svg>
-    );
-  }
 
   if (logoSrc) {
     return (

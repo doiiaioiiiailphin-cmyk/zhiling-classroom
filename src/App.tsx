@@ -25,7 +25,6 @@ import {
   isAndroidPlatform,
   isDesktopShell,
   isInteractiveDragBlocker,
-  isMacPlatform,
   useViewportLayout,
 } from './utils/desktopBridge';
 
@@ -385,7 +384,6 @@ export const App: React.FC = () => {
   );
 
   const isAndroid = isAndroidPlatform();
-  const isMac = isMacPlatform();
   const { isCompactPhoneLayout } = useViewportLayout();
   const prevActiveViewRef = useRef(activeView);
   const viewTransitionClass =
@@ -497,7 +495,7 @@ export const App: React.FC = () => {
 
       <div
         className={`h-full w-full overflow-hidden flex flex-col bg-[#F5F6F7] ${
-          isAndroid || windowMaximized || (inDesktopShell && !isMac)
+          isAndroid || windowMaximized
             ? 'rounded-none border-0'
             : inDesktopShell
               ? 'rounded-[16px] border border-[#CFD4DC]'

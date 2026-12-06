@@ -6,7 +6,7 @@ import sys
 from typing import Annotated, Literal
 from urllib.parse import quote
 
-from fastapi import APIRouter, Body, Depends, Request, Response, WebSocket
+from fastapi import APIRouter, Body, Depends, Query, Request, Response, WebSocket
 from fastapi.responses import StreamingResponse
 from pydantic import StrictBool
 
@@ -14,9 +14,11 @@ from .errors import AppError
 from .providers.asr import list_asr_models
 from .providers.llm import llm_adapter
 from .repository import Repository
+from .services.builtin_asr import DEFAULT_MODEL_ID, resolve_local_model_id
 from .schemas import (
     ASRModelsRequest, Aec3AddonStatus, AppSettings, BookmarkNowRequest, CaptureScreenRequest, ChatMessage, ChatRequest,
     Data, FlashcardItem, FolderCreate, FolderItem, FolderRename, LLMModelsRequest,
+    LocalAsrCatalogStatus, LocalAsrDownloadRequest, LocalAsrDriveInfo,
     NativeAudioDevices, QaSandboxRuntimeStatus, SearchHitItem, SegmentExplanation, SessionAttachmentItem,
     SessionCard, SessionCreate, SessionExportRequest, SessionPatch, SpeakerRename, StickyNoteBatchOpenPatch,
     StickyNoteCreate, StickyNoteItem, StickyNotePatch, UpdateApplyResult, UpdateCheckResult,
@@ -413,9 +415,35 @@ async def asr_models(body: ASRModelsRequest, request: Request) -> Data[list[str]
 
 
 @router.get("/addons/builtin-free-asr")
-async def get_builtin_asr(request: Request, response: Response) -> Data[bool]:
+async def get_builtin_asr(
+    request: Request,
+    response: Response,
+    model_id: Annotated[str | None, Query(alias="modelId")] = None,
+) -> Data[bool]:
     response.headers["Cache-Control"] = "no-store"
-    return Data(data=request.app.state.builtin_asr.ready())
+    resolved = model_id
+    if not resolved:
+        settings = await request.app.state.settings.get()
+        selected_cfg = settings.asr_providers.get(settings.selected_asr_provider_id)
+        if selected_cfg is not None and selected_cfg.protocol == "builtin-free-asr":
+            resolved = resolve_local_model_id(selected_cfg.provider_id, selected_cfg.selected_model_id)
+        else:
+            resolved = DEFAULT_MODEL_ID
+    return Data(data=request.app.state.builtin_asr.is_model_ready(resolved))
+
+
+@router.get("/addons/builtin-free-asr/catalog")
+async def get_builtin_asr_catalog(request: Request, response: Response) -> Data[LocalAsrCatalogStatus]:
+    response.headers["Cache-Control"] = "no-store"
+    status = request.app.state.builtin_asr.catalog_status()
+    return Data(data=LocalAsrCatalogStatus.model_validate(status))
+
+
+@router.get("/addons/builtin-free-asr/storage-drives")
+async def get_builtin_asr_drives(request: Request, response: Response) -> Data[list[LocalAsrDriveInfo]]:
+    response.headers["Cache-Control"] = "no-store"
+    drives = request.app.state.builtin_asr.list_storage_drives()
+    return Data(data=[LocalAsrDriveInfo.model_validate(item) for item in drives])
 
 
 @router.post("/addons/opencode/download", status_code=204)
@@ -436,20 +464,55 @@ async def download_opencode_stream(
 
 @router.post("/addons/builtin-free-asr/download", status_code=204)
 async def download_builtin_asr(
-    request: Request, confirmed: Annotated[Literal[True], Body(embed=True)],
+    request: Request, body: LocalAsrDownloadRequest,
 ) -> Response:
-    await request.app.state.builtin_asr.install(request.app.state.http)
+    if not body.confirmed:
+        raise AppError(400, "ASR_DOWNLOAD_NOT_CONFIRMED", "请先确认下载本地语音识别模型")
+    model_id = body.model_id or DEFAULT_MODEL_ID
+    await request.app.state.builtin_asr.install(
+        request.app.state.http, model_id=model_id, target_base_dir=body.target_base_dir
+    )
     return Response(status_code=204)
 
 
 @router.post("/addons/builtin-free-asr/download/stream")
 async def download_builtin_asr_stream(
-    request: Request, confirmed: Annotated[StrictBool, Body(embed=True)],
+    request: Request, body: LocalAsrDownloadRequest,
 ) -> StreamingResponse:
-    if not confirmed:
+    if not body.confirmed:
         raise AppError(400, "ASR_DOWNLOAD_NOT_CONFIRMED", "请先确认下载本地语音识别模型")
-    events = request.app.state.builtin_asr.download_stream(request.app.state.http)
+    model_id = body.model_id
+    if not model_id:
+        settings = await request.app.state.settings.get()
+        selected_cfg = settings.asr_providers.get(settings.selected_asr_provider_id)
+        if selected_cfg is not None and selected_cfg.protocol == "builtin-free-asr":
+            model_id = resolve_local_model_id(selected_cfg.provider_id, selected_cfg.selected_model_id)
+        else:
+            model_id = DEFAULT_MODEL_ID
+    events = request.app.state.builtin_asr.download_model_stream(
+        request.app.state.http, model_id=model_id, target_base_dir=body.target_base_dir
+    )
     return StreamingResponse(sse_encode(events), media_type="text/event-stream", headers=SSE_HEADERS)
+
+
+@router.post("/addons/builtin-free-asr/models/{model_id}/download/stream")
+async def download_local_asr_model_stream(
+    model_id: str,
+    request: Request,
+    body: LocalAsrDownloadRequest,
+) -> StreamingResponse:
+    if not body.confirmed:
+        raise AppError(400, "ASR_DOWNLOAD_NOT_CONFIRMED", "请先确认下载本地语音识别模型")
+    events = request.app.state.builtin_asr.download_model_stream(
+        request.app.state.http, model_id=model_id, target_base_dir=body.target_base_dir
+    )
+    return StreamingResponse(sse_encode(events), media_type="text/event-stream", headers=SSE_HEADERS)
+
+
+@router.delete("/addons/builtin-free-asr/models/{model_id}")
+async def delete_local_asr_model(model_id: str, request: Request) -> Data[LocalAsrCatalogStatus]:
+    status = request.app.state.builtin_asr.delete_model(model_id)
+    return Data(data=LocalAsrCatalogStatus.model_validate(status))
 
 
 @router.get("/addons/webrtc-aec3")

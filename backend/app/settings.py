@@ -42,6 +42,9 @@ LEGACY_DEFAULT_LLM_ROUTING = {
 
 ASR_PRESETS = (
     ("builtin-free-asr", "本地离线语音（SenseVoice）", "builtin-free-asr", "local://sensevoice"),
+    ("local-qwen3-asr", "Qwen3-ASR 0.6B（本地旗舰）", "builtin-free-asr", "local://qwen3-asr"),
+    ("local-funasr-nano", "Fun-ASR-Nano（本地抗噪/方言）", "builtin-free-asr", "local://funasr-nano"),
+    ("local-firered-asr2", "FireRedASR2-CTC（本地高速）", "builtin-free-asr", "local://firered-asr2"),
     ("openai-audio", "OpenAI 语音", "openai-audio", "https://api.openai.com/v1"),
     ("aliyun-asr", "阿里云通义听悟", "aliyun-tingwu", "wss://dashscope.aliyuncs.com/api-ws/v1/inference"),
     ("volcengine-asr", "豆包流式语音", "volcengine-asr", "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel"),
@@ -183,6 +186,7 @@ def default_settings() -> AppSettings:
         "enableWebrtcAec3": False,
         "aec3PromptDismissed": False,
         "enableDualChannelSpeakerSplit": True,
+        "enablePostSegmentRefinement": False,
         "globalHotwords": [],
         "desktopHotkeys": DesktopHotkeys().wire(),
         "qaSandbox": QaSandboxSettings().wire(),
@@ -253,6 +257,19 @@ class SettingsStore:
                         entry["name"] = "本地离线语音（SenseVoice）"
                     if entry.get("baseUrl") in ("", None, "builtin://default"):
                         entry["baseUrl"] = "local://sensevoice"
+                for key, name, protocol, endpoint in ASR_PRESETS:
+                    if key not in asr_map:
+                        asr_map[key] = {
+                            "providerId": key,
+                            "name": name,
+                            "protocol": protocol,
+                            "baseUrl": endpoint,
+                            "apiKey": "",
+                            "availableModels": [],
+                            "selectedModelId": "",
+                            **({"appId": ""} if key in ("volcengine-asr", "iflytek-asr", "tencent-asr") else {}),
+                            **({"isCustom": True} if key == "custom-asr" else {}),
+                        }
                 cur_sel = payload.get("selectedAsrProviderId")
                 cur_cfg = asr_map.get(cur_sel) if isinstance(cur_sel, str) else None
                 if cur_sel == "local-sensevoice" or (
@@ -268,6 +285,7 @@ class SettingsStore:
             payload.setdefault("enableWebrtcAec3", False)
             payload.setdefault("aec3PromptDismissed", False)
             payload.setdefault("enableDualChannelSpeakerSplit", True)
+            payload.setdefault("enablePostSegmentRefinement", False)
             payload.setdefault("globalHotwords", [])
             default_hk = DesktopHotkeys().model_dump(mode="json", by_alias=True)
             hotkeys = payload.get("desktopHotkeys")

@@ -130,6 +130,7 @@ function buildDefaultSettings(): AppSettings {
     enableWebrtcAec3: false,
     aec3PromptDismissed: false,
     enableDualChannelSpeakerSplit: true,
+    enablePostSegmentRefinement: true,
     globalHotwords: [],
     desktopHotkeys: {
       enabled: true,

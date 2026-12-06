@@ -107,7 +107,7 @@ class BackendTests(unittest.TestCase):
             self.assertTrue(settings["featureRouting"]["chat"]["enabled"])
             for auto_feat in ("sentenceCorrection", "resegmentation", "keyTermHighlight", "bubbleExplanation"):
                 self.assertFalse(settings["featureRouting"][auto_feat]["enabled"])
-            self.assertEqual(len(settings["asrProviders"]), 10)
+            self.assertEqual(len(settings["asrProviders"]), 13)
             self.assertEqual(settings["selectedAsrProviderId"], "builtin-free-asr")
             self.assertEqual(settings["llmProviders"]["openai"]["apiKey"], "")
             self.assertNotIn("lastFetchedAt", settings["llmProviders"]["openai"])

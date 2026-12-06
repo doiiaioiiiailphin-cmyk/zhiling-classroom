@@ -620,6 +620,9 @@ class MacOSPortTests(unittest.TestCase):
             "0x0112, 0xF120",  # SC_RESTORE
             "0x0112, 0xF020",  # SC_MINIMIZE
             "0x0112, 0xF060",  # SC_CLOSE
+            "transparent=True",
+            "(33, 1)",  # DWMWCP_DONOTROUND -> allow crisp 16px CSS rounded corners
+            "(34, 0xFFFFFFFE)",  # DWMWA_COLOR_NONE -> strip rectangular 1px border
         ):
             self.assertIn(required, shell_src)
         for forbidden in (
@@ -866,6 +869,51 @@ class MacOSPortTests(unittest.TestCase):
                 self.assertEqual(data["appVersion"], APP_VERSION)
                 self.assertEqual(len(data["distFingerprint"]), 10)
                 self.assertEqual(data["platform"], sys.platform)
+
+    def test_builtin_asr_runtime_single_slot_and_idle_unload(self):
+        import sys
+        import time
+        import types
+        from backend.app.services.builtin_asr import BuiltinAsrRuntime
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime = BuiltinAsrRuntime(root, verify_sha256=False, idle_unload_seconds=0.08)
+            runtime.model_dir.mkdir(parents=True)
+            runtime.model_path.write_bytes(b"onnx")
+            runtime.tokens_path.write_text("a 1\n", encoding="utf-8")
+            runtime.ready_marker.write_text("ok", encoding="utf-8")
+
+            created = []
+
+            def fake_from_sense_voice(**kwargs):
+                obj = {"lang": kwargs.get("language"), "seq": len(created) + 1}
+                created.append(obj)
+                return obj
+
+            fake_sherpa = types.SimpleNamespace(
+                OfflineRecognizer=types.SimpleNamespace(from_sense_voice=fake_from_sense_voice)
+            )
+            with (
+                patch.dict(sys.modules, {"sherpa_onnx": fake_sherpa}),
+                patch("backend.app.services.builtin_asr._sherpa_available", return_value=True),
+            ):
+                rec_zh = runtime.get_recognizer("zh")
+                self.assertEqual(rec_zh["lang"], "zh")
+                self.assertEqual(list(runtime._recognizers.keys()), ["zh"])
+
+                # Switching language evicts previous recognizer instead of stacking two 500MB models
+                rec_en = runtime.get_recognizer("en")
+                self.assertEqual(rec_en["lang"], "en")
+                self.assertEqual(list(runtime._recognizers.keys()), ["en"])
+                self.assertEqual(len(created), 2)
+
+                # Wait past idle_unload_seconds -> recognizer automatically unloaded
+                deadline = time.monotonic() + 1.5
+                while runtime._recognizers and time.monotonic() < deadline:
+                    time.sleep(0.03)
+                self.assertEqual(runtime._recognizers, {})
+                self.assertEqual(runtime.unload(), 0)
 
 
 if __name__ == "__main__":

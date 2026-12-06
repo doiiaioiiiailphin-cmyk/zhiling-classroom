@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <defs>
+    <linearGradient id="funasr_grad" x1="2.5" y1="2.5" x2="21.5" y2="21.5" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1456F0"/>
+      <stop offset="100%" stop-color="#0EA5E9"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="20" height="20" rx="5.5" fill="url(#funasr_grad)"/>
+  <path d="M6.8 10.2V13.8M9.8 7.8V16.2M12.8 6.4V17.6M15.8 8.8V15.2M18.3 10.8V13.2" stroke="white" stroke-width="1.9" stroke-linecap="round"/>
+</svg>

@@ -213,6 +213,7 @@ def create_app(
                     try:
                         await streams.pipeline.shutdown()
                     finally:
+                        builtin_asr.unload()
                         await opencode.close()
         finally:
             desktop.stop()

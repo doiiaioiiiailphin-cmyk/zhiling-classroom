@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
 from typing import Annotated, Generic, Literal, TypeVar
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints, model_validator
 from pydantic.alias_generators import to_camel, to_snake
 
 ApiProtocol = Literal["openai", "anthropic", "gemini", "openai-compatible"]
@@ -529,12 +529,53 @@ class AppSettings(WireModel):
     enable_webrtc_aec3: bool = False
     aec3_prompt_dismissed: bool = False
     enable_dual_channel_speaker_split: bool = True
+    enable_post_segment_refinement: bool = False
     global_hotwords: Annotated[list[Label], Field(max_length=200)] = Field(default_factory=list)
     desktop_hotkeys: DesktopHotkeys = Field(default_factory=DesktopHotkeys)
     qa_sandbox: QaSandboxSettings = Field(default_factory=QaSandboxSettings)
     enable_vad_auto_pause: bool
     auto_save_session: bool
     default_export_format: Literal["markdown", "docx", "txt", "srt", "vtt", "lrc"]
+
+
+class LocalAsrDriveInfo(WireModel):
+    id: str
+    root_path: str
+    label: str
+    recommended_dir: str
+    free_bytes: int
+    total_bytes: int
+    is_default: bool = False
+
+
+class LocalAsrModelStatus(WireModel):
+    id: str
+    provider_id: str
+    kind: Literal["asr", "addon"]
+    engine_type: str
+    name: str
+    vendor: str
+    description: str
+    tags: list[str]
+    expected_bytes: int
+    installed: bool
+    install_dir: str = ""
+    installed_size_bytes: int = 0
+    supports_hotwords: bool = False
+
+
+class LocalAsrCatalogStatus(WireModel):
+    sherpa_available: bool
+    preferred_base_dir: str
+    drives: list[LocalAsrDriveInfo]
+    models: list[LocalAsrModelStatus]
+    addons: list[LocalAsrModelStatus]
+
+
+class LocalAsrDownloadRequest(WireModel):
+    confirmed: StrictBool
+    model_id: str | None = None
+    target_base_dir: Annotated[str, StringConstraints(max_length=500)] | None = None
 
 
 class Aec3AddonStatus(WireModel):

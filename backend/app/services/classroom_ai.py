@@ -76,6 +76,35 @@ def _guard_filler_only_correction(raw_text: str, candidate: str) -> str:
     return refined
 
 
+def _guard_segment_terminology_refinement(original_text: str, candidate: str) -> str:
+    """段落级术语/同音错字纠偏护栏：仅允许修正错字与专业术语，严禁扩写或大幅删减。"""
+    orig = (original_text or "").strip()
+    refined = (candidate or "").strip()
+    if not orig:
+        return ""
+    if not refined:
+        return orig
+    orig_core = PUNCT_STRIP_RE.sub("", orig)
+    refined_core = PUNCT_STRIP_RE.sub("", refined)
+    if not orig_core or not refined_core:
+        return orig
+    if len(refined_core) > int(len(orig_core) * 1.20) + 2:
+        logger.info(
+            "Post-segment refinement attempted over-expansion (%d -> %d chars); keeping original",
+            len(orig_core),
+            len(refined_core),
+        )
+        return orig
+    if len(refined_core) < max(1, int(len(orig_core) * 0.80)):
+        logger.info(
+            "Post-segment refinement over-deleted text (%d -> %d chars); keeping original",
+            len(orig_core),
+            len(refined_core),
+        )
+        return orig
+    return refined
+
+
 FEATURE_THINKING: dict[Feature, ThinkingLevel] = {
     "chat": "max",
     "bubbleExplanation": "medium",
@@ -121,6 +150,15 @@ BATCH_CORRECTION_INSTRUCTION = (
     "也必须原样保留主体文字，严禁补全缺失成分、续写下文或借用前后句内容补写。\n"
     "3. 严禁删除不全的语句：只有当整条 rawText 全部由纯语气词与标点组成、删完不剩任何文字时，该条 refinedText 才输出空字符串 \"\"；"
     "任何包含实词、连接词、短语或半句残片的条目都必须保留原主体内容。"
+)
+
+POST_SEGMENT_REFINEMENT_INSTRUCTION = (
+    "以下是一段已经划分完整的课堂知识点转写（同一段落内上下文完整），同时附带了本堂课前文提取术语表 priorTerms 与领域热词 hotwords。\n"
+    "请你结合整段语境与参考术语表，对 utterances 中每句的 text 仅做【同音错别字、英文专有名词拼写与学科术语一致性】微调：\n"
+    "1. 重点修正语音识别常见的同音错别字、中英文专有名词大小写或拼写误差（参考 priorTerms、hotwords 与段落 topicTitle）；\n"
+    "2. 严禁扩写、改写句式、总结提炼、调换语序或改变说话人口吻；\n"
+    "3. 若某句本身已经准确或无明显同音/术语错字，必须原样输出其 text；禁止输出空字符串。\n"
+    "输出 JSON 列表 items，每项包含 utteranceId 和修正后的 refinedText。"
 )
 
 BATCH_RESEGMENT_INSTRUCTION = (
@@ -192,6 +230,11 @@ class ClassroomAI:
     async def merged_hotwords(self, session_id: str, settings: AppSettings) -> list[str]:
         folder_words = await self.repo.folder_hotwords_for_session(session_id)
         return list(dict.fromkeys([*folder_words, *settings.global_hotwords]))
+
+    async def merged_session_hotwords(self, session_id: str, settings: AppSettings) -> list[str]:
+        base_words = await self.merged_hotwords(session_id, settings)
+        session_terms = await self.repo.session_highlight_terms(session_id)
+        return list(dict.fromkeys([*base_words, *session_terms]))
 
     def is_feature_ready(self, settings: AppSettings, feature: Feature) -> bool:
         binding = settings.feature_routing.binding(feature)
@@ -650,6 +693,8 @@ class TranscriptPipeline:
         self.ai, self.repo, self.publish = ai, ai.repo, publish
         self.queues: dict[str, deque[str]] = {}
         self.workers: dict[str, asyncio.Task] = {}
+        self.refined_segments: set[str] = set()
+        self.on_terms_updated: Callable[[str], Awaitable[None]] | None = None
 
     def _open_code_features(self, settings: AppSettings) -> list[Feature]:
         if OPENCODE_FREE_PROVIDER_ID not in settings.llm_providers:
@@ -812,13 +857,19 @@ class TranscriptPipeline:
         await asyncio.gather(fetch_regroup(), fetch_highlights())
 
         use_refined = settings.feature_routing.sentence_correction.enabled
+        split_new_seg_ids: list[str] = []
+        closed_seg_ids: list[str] = []
         async with self.ai.locks.get("transcript:" + session_id):
             if regroup_decisions:
                 regrouped_any = False
                 for uid, decision in regroup_decisions:
                     try:
-                        await self.repo.regroup(uid, decision)
+                        info = await self.repo.utterance_raw_and_segment(uid)
+                        prev_seg_id = info[1] if info else None
+                        next_seg_id = await self.repo.regroup(uid, decision)
                         regrouped_any = True
+                        if decision.action == "create_new_segment" and prev_seg_id and next_seg_id != prev_seg_id:
+                            split_new_seg_ids.append(next_seg_id)
                     except AppError as error:
                         if error.status != 404:
                             raise
@@ -835,6 +886,83 @@ class TranscriptPipeline:
                     await self.publish(session_id, "highlights.updated", HighlightsEvent(
                         segment_id=seg_id, highlights=highlights,
                     ).wire())
+
+        for new_seg_id in split_new_seg_ids:
+            closed_seg_id = await self.repo.preceding_segment_id(session_id, new_seg_id)
+            if closed_seg_id and closed_seg_id not in closed_seg_ids:
+                closed_seg_ids.append(closed_seg_id)
+
+        if extracted_terms and self.on_terms_updated is not None:
+            try:
+                await self.on_terms_updated(session_id)
+            except Exception as exc:
+                logger.debug("Live hotwords refresh failed: %s", exc)
+
+        if (
+            closed_seg_ids
+            and getattr(settings, "enable_post_segment_refinement", True)
+            and self.ai.is_feature_ready(settings, "sentenceCorrection")
+        ):
+            for closed_seg_id in closed_seg_ids:
+                try:
+                    await self.refine_completed_segment(session_id, closed_seg_id, settings)
+                except Exception as exc:
+                    logger.warning("Post-segment refinement failed (%s): %s", closed_seg_id, exc)
+
+    async def refine_completed_segment(self, session_id: str, segment_id: str, settings: AppSettings) -> int:
+        if not segment_id or segment_id in self.refined_segments:
+            return 0
+        if not getattr(settings, "enable_post_segment_refinement", True):
+            return 0
+        if not self.ai.is_feature_ready(settings, "sentenceCorrection"):
+            return 0
+        context = await self.repo.segment_refinement_context(session_id, segment_id)
+        if context is None:
+            return 0
+        hotwords = await self.ai.merged_session_hotwords(session_id, settings)
+        if hotwords:
+            context["hotwords"] = hotwords[:120]
+        orig_map = {
+            str(item.get("utteranceId") or ""): str(item.get("text") or "")
+            for item in (context.get("utterances") or [])
+            if isinstance(item, dict)
+        }
+        model, binding = self.ai.adapter(settings, "sentenceCorrection")
+        async with self.ai.capacity:
+            result, _ = await model.complete_with_thinking(
+                binding.model_id,
+                POST_SEGMENT_REFINEMENT_INSTRUCTION + TRUST_BOUNDARY,
+                [Turn("user", as_json(context))],
+                BatchCorrection,
+                session_id=session_id,
+                thinking="none",
+            )
+        self.refined_segments.add(segment_id)
+        updated_count = 0
+        async with self.ai.locks.get("transcript:" + session_id):
+            for item in result.items:
+                uid = item.utterance_id
+                orig = orig_map.get(uid)
+                if orig is None:
+                    continue
+                safe_refined = _guard_segment_terminology_refinement(orig, item.refined_text)
+                if safe_refined == orig:
+                    continue
+                try:
+                    seg_id, highlights = await self.repo.save_correction(uid, safe_refined)
+                except AppError as error:
+                    if error.status == 404:
+                        continue
+                    raise
+                updated_count += 1
+                await self.publish(session_id, "utterance.corrected", CorrectedEvent(
+                    segment_id=seg_id, utterance_id=uid, refined_text=safe_refined,
+                ).wire())
+                if highlights is not None:
+                    await self.publish(session_id, "highlights.updated", HighlightsEvent(
+                        segment_id=seg_id, highlights=highlights,
+                    ).wire())
+        return updated_count
 
     async def run_stage(self, session_id, target, settings, feature, stage):
         try:

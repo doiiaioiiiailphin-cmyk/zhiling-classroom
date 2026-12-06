@@ -22,7 +22,7 @@ from ..schemas import (
 )
 from ..settings import SettingsStore
 from .audio import AudioArchive, AudioStorage, WebmDecoder, decode_media_to_pcm16k
-from .builtin_asr import BuiltinAsrRuntime
+from .builtin_asr import BuiltinAsrRuntime, resolve_local_model_id
 from .classroom_ai import ClassroomAI, TranscriptPipeline
 
 logger = logging.getLogger(__name__)
@@ -65,14 +65,28 @@ class ClassroomStreams:
         self.ai = ai
         self.builtin_asr = builtin_asr
         self.sinks: dict[str, SocketSink] = {}
+        self.active_recognitions: dict[str, RecognitionRun] = {}
         self.pipeline = TranscriptPipeline(ai, self.publish)
+        self.pipeline.on_terms_updated = self.refresh_live_hotwords
+
+    async def refresh_live_hotwords(self, session_id: str) -> None:
+        run = self.active_recognitions.get(session_id)
+        if run is None or run.active_adapter is None or not hasattr(run.active_adapter, "update_hotwords"):
+            return
+        try:
+            settings = await self.settings.get()
+            terms = await self.ai.merged_session_hotwords(session_id, settings)
+            run.active_adapter.update_hotwords(terms)
+        except Exception as exc:
+            logger.debug("refresh_live_hotwords error: %s", exc)
 
     def active_asr(self, settings: AppSettings) -> ASRProvider:
         config = settings.asr_providers.get(settings.selected_asr_provider_id)
         if config is None:
             raise AppError(400, "ASR_NOT_CONFIGURED", "请在设置中选择语音供应商")
         if config.protocol == "builtin-free-asr":
-            self.builtin_asr.require()
+            model_id = resolve_local_model_id(config.provider_id, config.selected_model_id)
+            self.builtin_asr.require(model_id)
         return config
 
     async def publish(self, session_id: str, kind: str, payload: dict) -> bool:
@@ -375,6 +389,7 @@ class RecognitionRun:
         self.last_final_ms = offset_ms
         self.total_bytes = 0
         self.closing = False
+        self.active_adapter = None
         self.pending: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=512)
         self.task = asyncio.create_task(self.run())
 
@@ -405,6 +420,8 @@ class RecognitionRun:
                 self.options,
                 builtin_asr=self.connection.owner.builtin_asr,
             )
+            self.active_adapter = adapter
+            self.connection.owner.active_recognitions[self.connection.id] = self
             await adapter.start()
             has_physical_dual_split = (
                 self.settings.enable_dual_channel_speaker_split
@@ -432,6 +449,9 @@ class RecognitionRun:
             logger.error("Unexpected ASR failure (%s)", type(error).__name__)
             await sink.error(AppError(502, "ASR_STREAM_FAILED", "语音处理遇到错误，暂停后可重新连接"))
         finally:
+            if self.connection.owner.active_recognitions.get(self.connection.id) is self:
+                self.connection.owner.active_recognitions.pop(self.connection.id, None)
+            self.active_adapter = None
             for task in tasks:
                 if not task.done():
                     task.cancel()
@@ -584,7 +604,7 @@ class ClassroomConnection:
             return
         settings = await self.owner.settings.get()
         self.owner.active_asr(settings)
-        self.hotwords = await self.owner.ai.merged_hotwords(self.id, settings)
+        self.hotwords = await self.owner.ai.merged_session_hotwords(self.id, settings)
         self.save_audio = settings.auto_save_session
         if self.format.encoding == "opus_webm":
             decoder = WebmDecoder(self.accept_pcm)

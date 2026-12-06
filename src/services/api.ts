@@ -11,6 +11,8 @@ import type {
   ClassSessionCard,
   FlashcardItem,
   FolderItem,
+  LocalAsrCatalogStatus,
+  LocalAsrDriveInfo,
   NativeAudioDevices,
   OpenCodeDownloadProgress,
   QaSandboxRuntimeStatus,
@@ -781,23 +783,45 @@ export const api = {
     });
   },
 
-  getBuiltinAsrReady(): Promise<boolean> {
-    return requestJson<boolean>('/addons/builtin-free-asr', { cache: 'no-store' });
+  getBuiltinAsrReady(modelId?: string): Promise<boolean> {
+    const query = modelId ? `?modelId=${encodeURIComponent(modelId)}` : '';
+    return requestJson<boolean>(`/addons/builtin-free-asr${query}`, { cache: 'no-store' });
   },
 
-  downloadBuiltinAsr(): Promise<void> {
+  getLocalAsrCatalog(): Promise<LocalAsrCatalogStatus> {
+    return requestJson<LocalAsrCatalogStatus>('/addons/builtin-free-asr/catalog', {
+      cache: 'no-store',
+    });
+  },
+
+  getLocalAsrDrives(): Promise<LocalAsrDriveInfo[]> {
+    return requestJson<LocalAsrDriveInfo[]>('/addons/builtin-free-asr/storage-drives', {
+      cache: 'no-store',
+    });
+  },
+
+  downloadBuiltinAsr(options?: { modelId?: string; targetBaseDir?: string }): Promise<void> {
     return requestJson<void>('/addons/builtin-free-asr/download', {
       method: 'POST',
-      body: JSON.stringify({ confirmed: true }),
+      body: JSON.stringify({
+        confirmed: true,
+        ...(options?.modelId ? { modelId: options.modelId } : {}),
+        ...(options?.targetBaseDir ? { targetBaseDir: options.targetBaseDir } : {}),
+      }),
     });
   },
 
   streamDownloadBuiltinAsr(
-    onProgress?: (progress: OpenCodeDownloadProgress) => void
+    onProgress?: (progress: OpenCodeDownloadProgress) => void,
+    options?: { modelId?: string; targetBaseDir?: string }
   ): Promise<boolean> {
     return requestSse<boolean>(
       '/addons/builtin-free-asr/download/stream',
-      { confirmed: true },
+      {
+        confirmed: true,
+        ...(options?.modelId ? { modelId: options.modelId } : {}),
+        ...(options?.targetBaseDir ? { targetBaseDir: options.targetBaseDir } : {}),
+      },
       (frame) => {
         if (frame.type === 'progress') {
           onProgress?.({
@@ -808,6 +832,38 @@ export const api = {
           });
         }
       }
+    );
+  },
+
+  streamDownloadLocalAsrModel(
+    modelId: string,
+    targetBaseDir?: string,
+    onProgress?: (progress: OpenCodeDownloadProgress) => void
+  ): Promise<boolean> {
+    return requestSse<boolean>(
+      `/addons/builtin-free-asr/models/${encodeURIComponent(modelId)}/download/stream`,
+      {
+        confirmed: true,
+        modelId,
+        ...(targetBaseDir ? { targetBaseDir } : {}),
+      },
+      (frame) => {
+        if (frame.type === 'progress') {
+          onProgress?.({
+            stage: frame.stage as OpenCodeDownloadProgress['stage'],
+            downloadedBytes: frame.downloadedBytes,
+            totalBytes: frame.totalBytes,
+            percent: frame.percent,
+          });
+        }
+      }
+    );
+  },
+
+  deleteLocalAsrModel(modelId: string): Promise<LocalAsrCatalogStatus> {
+    return requestJson<LocalAsrCatalogStatus>(
+      `/addons/builtin-free-asr/models/${encodeURIComponent(modelId)}`,
+      { method: 'DELETE' }
     );
   },
 
@@ -897,8 +953,8 @@ export const api = {
   checkAppUpdates(force = false): Promise<UpdateCheckResult> {
     if (IS_MOCK_MODE) {
       return Promise.resolve({
-        currentVersion: '0.1.20',
-        latestVersion: '0.1.20',
+        currentVersion: '0.1.21',
+        latestVersion: '0.1.21',
         hasUpdate: false,
         releaseTitle: '',
         releaseNotes: '',

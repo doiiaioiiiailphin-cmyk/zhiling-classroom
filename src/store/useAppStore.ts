@@ -5,6 +5,7 @@ let nextChatDraftPrefillSeq = 0;
 let nextAudioSeekSeq = 0;
 let nextStickyNoteJumpSeq = 0;
 let activeChatAbortController: AbortController | null = null;
+import { resolveLocalAsrModelId } from '../constants/providers';
 import { AddonDownloadCancelled, api, ApiRequestError, IS_MOCK_MODE } from '../services/api';
 import { classroomSocket } from '../services/classroomSocket';
 import {
@@ -328,7 +329,7 @@ interface AppStoreState {
   clearNotice: () => void;
 
   ensureBuiltinAsrReady: () => Promise<boolean>;
-  confirmAddonDownload: () => Promise<void>;
+  confirmAddonDownload: (targetBaseDir?: string) => Promise<void>;
   closeAddonDownload: () => void;
   refreshAec3AddonStatus: () => Promise<Aec3AddonStatus>;
   refreshQaSandboxStatus: () => Promise<QaSandboxRuntimeStatus>;
@@ -857,27 +858,34 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       if (checkingBuiltinAsr) return false;
       checkingBuiltinAsr = true;
       try {
-        if (await api.getBuiltinAsrReady()) return true;
+        const modelId = resolveLocalAsrModelId(provider.providerId);
+        if (await api.getBuiltinAsrReady(modelId)) return true;
         return await askToDownload('asr');
       } catch (err) {
-        showNotice('error', err instanceof Error ? err.message : '无法检查默认语音组件，请重试');
+        showNotice('error', err instanceof Error ? err.message : '无法检查本地语音组件，请重试');
         return false;
       } finally {
         checkingBuiltinAsr = false;
       }
     },
 
-    confirmAddonDownload: async () => {
+    confirmAddonDownload: async (targetBaseDir?: string) => {
       const { addon, stage } = get().addonDownload;
       if (stage !== 'confirm') return;
+      const settings = get().settings;
+      const providerId = settings?.selectedAsrProviderId ?? 'builtin-free-asr';
+      const modelId = resolveLocalAsrModelId(providerId);
       set({
         addonDownload: { addon, stage: 'downloading' },
         addonDownloadProgress: null,
       });
       try {
-        await api.streamDownloadBuiltinAsr((progress) => {
-          set({ addonDownloadProgress: progress });
-        });
+        await api.streamDownloadBuiltinAsr(
+          (progress) => {
+            set({ addonDownloadProgress: progress });
+          },
+          { modelId, targetBaseDir }
+        );
         finishDownloadPrompt(true);
       } catch (err) {
         set({

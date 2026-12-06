@@ -451,12 +451,47 @@ export interface AppSettings {
   enableWebrtcAec3: boolean;
   aec3PromptDismissed: boolean;
   enableDualChannelSpeakerSplit: boolean;
+  enablePostSegmentRefinement?: boolean;
   globalHotwords: string[];
   desktopHotkeys: DesktopHotkeys;
   qaSandbox?: QaSandboxSettings;
   enableVadAutoPause: boolean;
   autoSaveSession: boolean;
   defaultExportFormat: DocumentExportFormat;
+}
+
+export interface LocalAsrDriveInfo {
+  id: string;
+  rootPath: string;
+  label: string;
+  recommendedDir: string;
+  freeBytes: number;
+  totalBytes: number;
+  isDefault: boolean;
+}
+
+export interface LocalAsrModelStatus {
+  id: string;
+  providerId: string;
+  kind: 'asr' | 'addon';
+  engineType: string;
+  name: string;
+  vendor: string;
+  description: string;
+  tags: string[];
+  expectedBytes: number;
+  installed: boolean;
+  installDir: string;
+  installedSizeBytes: number;
+  supportsHotwords: boolean;
+}
+
+export interface LocalAsrCatalogStatus {
+  sherpaAvailable: boolean;
+  preferredBaseDir: string;
+  drives: LocalAsrDriveInfo[];
+  models: LocalAsrModelStatus[];
+  addons: LocalAsrModelStatus[];
 }
 
 // WebSocket 实时事件消息定义（后端推送给前端）

@@ -21,11 +21,18 @@ import {
   API_PROTOCOL_OPTIONS,
   ASR_PROVIDER_PRESETS,
   LLM_PROVIDER_PRESETS,
+  isLocalAsrProvider,
+  resolveLocalAsrModelId,
 } from '../../constants/providers';
 import { useAudioDevices } from '../../hooks/useAudioDevices';
 import { IS_MOCK_MODE, api } from '../../services/api';
 import { useAppStore } from '../../store/useAppStore';
-import type { AIModuleKey, ApiProtocol, DesktopHotkeys } from '../../types/domain';
+import type {
+  AIModuleKey,
+  ApiProtocol,
+  DesktopHotkeys,
+  LocalAsrCatalogStatus,
+} from '../../types/domain';
 import {
   formatShortcutLabel,
   getDefaultDesktopHotkeys,
@@ -38,6 +45,7 @@ import { useOverscrollSpring } from '../../hooks/useOverscrollSpring';
 import { triggerHaptic } from '../../utils/springPhysics';
 import { ProviderIcon } from '../icons/ProviderIcons';
 import { IconButton } from '../ui/IconButton';
+import { LocalAsrManager } from './LocalAsrManager';
 import { MobileSpringPage } from '../ui/MobileSpringPage';
 import { Modal } from '../ui/Modal';
 import { Select } from '../ui/Select';
@@ -92,7 +100,6 @@ export const SettingsModal: React.FC = () => {
     qaSandboxDownloadProgress,
     refreshQaSandboxStatus,
     installQaSandboxRuntime,
-    ensureBuiltinAsrReady,
     updateSettings,
     requestToggleWebrtcAec3,
     setMicChannel,
@@ -109,6 +116,8 @@ export const SettingsModal: React.FC = () => {
   const [mobileSection, setMobileSection] = useState<SettingsTabKey | null>(null);
   const [mobileNavMotion, setMobileNavMotion] = useState<'none' | 'push' | 'pop'>('none');
   const [localAsrReady, setLocalAsrReady] = useState<boolean | null>(null);
+  const [localAsrCatalog, setLocalAsrCatalog] = useState<LocalAsrCatalogStatus | null>(null);
+  const [selectedLocalDriveDir, setSelectedLocalDriveDir] = useState<string>('');
   const [recordingHotkeyKey, setRecordingHotkeyKey] = useState<
     Exclude<keyof DesktopHotkeys, 'enabled'> | null
   >(null);
@@ -153,18 +162,30 @@ export const SettingsModal: React.FC = () => {
     let active = true;
     void refreshQaSandboxStatus().catch(() => undefined);
     if (IS_MOCK_MODE) return;
+    const selectedLocalModelId =
+      settings && isLocalAsrProvider(settings.selectedAsrProviderId)
+        ? resolveLocalAsrModelId(settings.selectedAsrProviderId)
+        : undefined;
     void api
-      .getBuiltinAsrReady()
+      .getBuiltinAsrReady(selectedLocalModelId)
       .then((ready) => {
         if (active) setLocalAsrReady(ready);
       })
       .catch(() => {
         if (active) setLocalAsrReady(null);
       });
+    void api
+      .getLocalAsrCatalog()
+      .then((catalog) => {
+        if (!active) return;
+        setLocalAsrCatalog(catalog);
+        setSelectedLocalDriveDir((prev) => prev || catalog.preferredBaseDir);
+      })
+      .catch(() => undefined);
     return () => {
       active = false;
     };
-  }, [settingsOpen, addonDownload.stage, refreshQaSandboxStatus]);
+  }, [settingsOpen, settings?.selectedAsrProviderId, addonDownload.stage, refreshQaSandboxStatus]);
 
   const handleMobileBack = useCallback((): boolean => {
     if (!settingsOpen || !useMobilePageLayout) return false;
@@ -259,10 +280,18 @@ export const SettingsModal: React.FC = () => {
         ? `${selectedLlm.name} · 已填密钥，待拉取模型`
         : `${selectedLlm.name} · 待配置 API Key`;
 
-  const asrSummarySubtitle =
-    selectedAsr.providerId === 'builtin-free-asr'
-      ? `${selectedAsr.name} · ${localAsrReady ? '离线模型已就绪' : '首次使用自动下载'}`
-      : `${selectedAsr.name} · ${selectedAsr.selectedModelId || '待配置密钥与模型'}`;
+  const isSelectedAsrLocal = isLocalAsrProvider(selectedAsr.providerId);
+  const selectedLocalCatalogModel = localAsrCatalog?.models.find(
+    (item) => item.providerId === selectedAsr.providerId
+  );
+  const effectiveLocalReady =
+    selectedLocalCatalogModel !== undefined
+      ? selectedLocalCatalogModel.installed
+      : localAsrReady;
+
+  const asrSummarySubtitle = isSelectedAsrLocal
+    ? `${selectedAsr.name} · ${effectiveLocalReady ? '离线模型已就绪' : '待下载模型'}`
+    : `${selectedAsr.name} · ${selectedAsr.selectedModelId || '待配置密钥与模型'}`;
 
   const defaultExportLabel =
     EXPORT_FORMAT_LABELS[settings.defaultExportFormat] ?? settings.defaultExportFormat;
@@ -880,7 +909,7 @@ export const SettingsModal: React.FC = () => {
                       {selectedAsr.name}
                     </div>
                     <div className="text-[14px] text-[#646A73] truncate mt-0.5">
-                      {selectedAsr.providerId === 'builtin-free-asr'
+                      {isSelectedAsrLocal
                         ? '本地离线识别 · 免 API Key'
                         : '云端实时流式语音识别'}
                     </div>
@@ -895,29 +924,34 @@ export const SettingsModal: React.FC = () => {
           </section>
 
           {/* 分组 2：引擎状态或云端密钥配置 */}
-          {selectedAsr.providerId === 'builtin-free-asr' ? (
-            <section className="rounded-2xl border border-[#BEDAFF] bg-[#F0F5FF] p-4 space-y-3">
-              <div className="flex items-center justify-between gap-2 flex-wrap">
-                <span className="text-[15px] font-semibold text-[#1F2329]">
-                  SenseVoice-Small 本地离线引擎
-                </span>
-                <span className="px-2.5 py-0.5 rounded-md bg-white border border-[#BEDAFF] text-[14px] font-medium text-[#1456F0]">
-                  {localAsrReady ? '模型已就绪' : '首次使用自动下载'}
-                </span>
-              </div>
-              <p className="text-[14px] leading-relaxed text-[#4E5969]">
-                完全在本机运行的离线语音转写模型（支持中英混合与自动标点，首次下载约 239 MB）。不依赖云端网络、无额度限制，也无需填写任何 API Key。
-              </p>
-              {localAsrReady === false && (
-                <button
-                  type="button"
-                  onClick={() => void ensureBuiltinAsrReady()}
-                  className="w-full min-h-10 py-2 px-4 rounded-xl bg-[#1456F0] text-white text-[14px] font-medium hover:bg-[#3370FF] active:bg-[#0F45C9] transition-colors cursor-pointer"
-                >
-                  立即下载本地模型
-                </button>
-              )}
-            </section>
+          {isSelectedAsrLocal ? (
+            <LocalAsrManager
+              selectedProviderId={selectedAsr.providerId}
+              catalog={localAsrCatalog}
+              selectedDriveDir={selectedLocalDriveDir}
+              onChangeDriveDir={setSelectedLocalDriveDir}
+              onSelectProvider={(providerId) =>
+                void updateSettings((prev) => ({
+                  ...prev,
+                  selectedAsrProviderId: providerId,
+                  ...(providerId !== 'builtin-free-asr'
+                    ? { enablePostSegmentRefinement: true }
+                    : {}),
+                }))
+              }
+              onCatalogChange={(nextCatalog) => {
+                setLocalAsrCatalog(nextCatalog);
+                const cur = nextCatalog.models.find((m) => m.providerId === selectedAsr.providerId);
+                if (cur) setLocalAsrReady(cur.installed);
+              }}
+              enablePostSegmentRefinement={settings.enablePostSegmentRefinement ?? false}
+              onTogglePostSegmentRefinement={(checked) =>
+                void updateSettings((prev) => ({
+                  ...prev,
+                  enablePostSegmentRefinement: checked,
+                }))
+              }
+            />
           ) : (
             <section className="space-y-2">
               <h3 className="text-[14px] font-medium text-[#646A73] px-1">云端语音鉴权与模型</h3>
@@ -2103,7 +2137,7 @@ export const SettingsModal: React.FC = () => {
                             {selectedAsr.name}
                           </div>
                           <div className="text-[14px] text-[#4E5969]">
-                            {selectedAsr.providerId === 'builtin-free-asr'
+                            {isSelectedAsrLocal
                               ? '纯本地离线语音识别 · 首次使用下载模型 · 无需 API Key'
                               : '实时流式语音识别与角色分离'}
                           </div>
@@ -2116,31 +2150,34 @@ export const SettingsModal: React.FC = () => {
                     </button>
                   </div>
 
-                  {selectedAsr.providerId === 'builtin-free-asr' ? (
-                    <div className="rounded-xl border border-[#BEDAFF] bg-[#F0F4FF]/70 p-4 space-y-3">
-                      <div className="flex items-center justify-between gap-2 flex-wrap">
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <span className="text-[15px] font-semibold text-[#1F2329]">
-                            SenseVoice-Small 本地离线引擎
-                          </span>
-                          <span className="px-2 py-0.5 rounded-md bg-[#EBF2FF] border border-[#BEDAFF] text-[14px] font-medium text-[#1456F0]">
-                            {localAsrReady ? '模型已就绪' : '首次使用自动下载'}
-                          </span>
-                        </div>
-                        {localAsrReady === false && (
-                          <button
-                            type="button"
-                            onClick={() => void ensureBuiltinAsrReady()}
-                            className="h-9 px-3.5 rounded-lg bg-[#1456F0] text-white text-[14px] font-medium hover:bg-[#3370FF] transition-colors cursor-pointer"
-                          >
-                            立即下载模型
-                          </button>
-                        )}
-                      </div>
-                      <p className="text-[14px] leading-relaxed text-[#4E5969]">
-                        完全在本机运行的离线语音转写模型（支持中文、英文、中英混合与自动标点，首次下载约 239 MB）。不依赖云端网络、无额度限制，也无需填写任何 API Key。
-                      </p>
-                    </div>
+                  {isSelectedAsrLocal ? (
+                    <LocalAsrManager
+                      selectedProviderId={selectedAsr.providerId}
+                      catalog={localAsrCatalog}
+                      selectedDriveDir={selectedLocalDriveDir}
+                      onChangeDriveDir={setSelectedLocalDriveDir}
+                      onSelectProvider={(providerId) =>
+                        void updateSettings((prev) => ({
+                          ...prev,
+                          selectedAsrProviderId: providerId,
+                          ...(providerId !== 'builtin-free-asr'
+                            ? { enablePostSegmentRefinement: true }
+                            : {}),
+                        }))
+                      }
+                      onCatalogChange={(nextCatalog) => {
+                        setLocalAsrCatalog(nextCatalog);
+                        const cur = nextCatalog.models.find((m) => m.providerId === selectedAsr.providerId);
+                        if (cur) setLocalAsrReady(cur.installed);
+                      }}
+                      enablePostSegmentRefinement={settings.enablePostSegmentRefinement ?? false}
+                      onTogglePostSegmentRefinement={(checked) =>
+                        void updateSettings((prev) => ({
+                          ...prev,
+                          enablePostSegmentRefinement: checked,
+                        }))
+                      }
+                    />
                   ) : (
                     <>
                       {selectedAsr.isCustom && (
@@ -2770,14 +2807,16 @@ export const SettingsModal: React.FC = () => {
         onClose={() => setAsrPickerOpen(false)}
         title="选择语音转写供应商"
         selectedId={settings.selectedAsrProviderId}
-        options={ASR_PROVIDER_PRESETS.map((p) => ({
-          id: p.id,
-          name: p.name,
-          configured:
-            p.id === 'builtin-free-asr'
-              ? true
+        options={ASR_PROVIDER_PRESETS.map((p) => {
+          const catalogMatch = localAsrCatalog?.models.find((m) => m.providerId === p.id);
+          return {
+            id: p.id,
+            name: p.name,
+            configured: isLocalAsrProvider(p.id)
+              ? (catalogMatch?.installed ?? p.id === 'builtin-free-asr')
               : Boolean(settings.asrProviders[p.id]?.apiKey.trim()),
-        }))}
+          };
+        })}
         onSelect={(providerId) => {
           void updateSettings((prev) => ({
             ...prev,

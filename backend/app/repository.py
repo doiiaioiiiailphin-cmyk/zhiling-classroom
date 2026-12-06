@@ -706,6 +706,64 @@ class Repository:
                 return None
             return utterance.raw_text, utterance.segment_id
 
+    async def session_highlight_terms(self, session_id: str, *, limit: int = 80) -> list[str]:
+        async with self.db.sessions() as db:
+            rows = list(await db.scalars(
+                select(SegmentHighlight.term)
+                .join(Segment, Segment.id == SegmentHighlight.segment_id)
+                .where(Segment.session_id == session_id)
+                .order_by(Segment.order_index.desc(), SegmentHighlight.term)
+                .limit(limit * 2)
+            ))
+            return list(dict.fromkeys(term.strip() for term in rows if term and term.strip()))[:limit]
+
+    async def preceding_segment_id(self, session_id: str, segment_id: str) -> str | None:
+        async with self.db.sessions() as db:
+            cur = await db.get(Segment, segment_id)
+            if cur is None or cur.session_id != session_id:
+                return None
+            return await db.scalar(
+                select(Segment.id)
+                .where(Segment.session_id == session_id, Segment.order_index < cur.order_index)
+                .order_by(Segment.order_index.desc())
+                .limit(1)
+            )
+
+    async def segment_refinement_context(self, session_id: str, segment_id: str) -> dict | None:
+        async with self.db.sessions() as db:
+            seg = await db.get(Segment, segment_id)
+            if seg is None or seg.session_id != session_id:
+                return None
+            rows = list(await db.execute(
+                select(Utterance, Speaker.label)
+                .outerjoin(Speaker, Speaker.id == Utterance.speaker_id)
+                .where(Utterance.segment_id == segment_id)
+                .order_by(Utterance.created_at, Utterance.id)
+            ))
+            utterances = [
+                {
+                    "utteranceId": u.id,
+                    "speaker": spk_label or "发言人",
+                    "text": (u.refined_text or u.raw_text).strip(),
+                }
+                for u, spk_label in rows
+                if not u.is_manual_edited and (u.refined_text or u.raw_text).strip()
+            ]
+            if not utterances:
+                return None
+            prior_terms = list(await db.scalars(
+                select(SegmentHighlight.term)
+                .join(Segment, Segment.id == SegmentHighlight.segment_id)
+                .where(Segment.session_id == session_id, Segment.order_index <= seg.order_index)
+                .order_by(Segment.order_index.desc())
+                .limit(60)
+            ))
+            return {
+                "topicTitle": seg.topic_title,
+                "priorTerms": list(dict.fromkeys(t.strip() for t in prior_terms if t and t.strip()))[:40],
+                "utterances": utterances,
+            }
+
     async def batch_regroup_context(self, utterance_ids: list[str]) -> dict | None:
         if not utterance_ids:
             return None
