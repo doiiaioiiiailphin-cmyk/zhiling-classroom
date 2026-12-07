@@ -112,15 +112,63 @@ export async function encodePcmToMp3Blob(
   return new Blob(mp3Chunks as BlobPart[], { type: 'audio/mpeg' });
 }
 
+export function resampleFloat32Mono(
+  input: Float32Array,
+  fromRate: number,
+  toRate: number
+): Float32Array {
+  if (fromRate === toRate || input.length <= 1) {
+    return input;
+  }
+  const ratio = toRate / Math.max(1, fromRate);
+  const outLen = Math.max(1, Math.round(input.length * ratio));
+  const out = new Float32Array(outLen);
+  const step = (input.length - 1) / Math.max(1, outLen - 1);
+  for (let i = 0; i < outLen; i += 1) {
+    const pos = i * step;
+    const idx = Math.floor(pos);
+    const frac = pos - idx;
+    const a = input[idx] ?? 0;
+    const b = input[Math.min(input.length - 1, idx + 1)] ?? a;
+    out[i] = a + (b - a) * frac;
+  }
+  return out;
+}
+
+export async function pickSupportedAacSampleRate(sourceRate: number): Promise<number | null> {
+  if (typeof AudioEncoder === 'undefined' || typeof AudioData === 'undefined') {
+    return null;
+  }
+  const candidates = Array.from(new Set([48000, 44100, sourceRate].filter((r) => r >= 8000)));
+  for (const rate of candidates) {
+    try {
+      const support = await AudioEncoder.isConfigSupported({
+        codec: 'mp4a.40.2',
+        numberOfChannels: 1,
+        sampleRate: rate,
+        bitrate: 128_000,
+      });
+      if (support.supported) {
+        return rate;
+      }
+    } catch {
+      // try next sample rate
+    }
+  }
+  return null;
+}
+
 export async function encodePcmToM4aBlob(
   pcmFloat32: Float32Array,
   sampleRate: number,
   onProgress?: (percent: number) => void,
   signal?: AbortSignal
 ): Promise<Blob> {
-  if (typeof AudioEncoder === 'undefined' || typeof AudioData === 'undefined') {
+  const targetRate = await pickSupportedAacSampleRate(sampleRate);
+  if (!targetRate) {
     throw new Error('当前运行环境不支持 AAC 编码，请改用 MP3 或 WAV 导出');
   }
+  const samples = resampleFloat32Mono(pcmFloat32, sampleRate, targetRate);
 
   const target = new ArrayBufferTarget();
   const muxer = new Muxer({
@@ -128,7 +176,7 @@ export async function encodePcmToM4aBlob(
     audio: {
       codec: 'aac',
       numberOfChannels: 1,
-      sampleRate,
+      sampleRate: targetRate,
     },
     fastStart: 'in-memory',
   });
@@ -144,25 +192,25 @@ export async function encodePcmToM4aBlob(
   encoder.configure({
     codec: 'mp4a.40.2',
     numberOfChannels: 1,
-    sampleRate,
+    sampleRate: targetRate,
     bitrate: 128_000,
   });
 
-  const chunkSamples = Math.max(1024, Math.floor(sampleRate * 0.5));
-  for (let offset = 0; offset < pcmFloat32.length; offset += chunkSamples) {
+  const chunkSamples = Math.max(1024, Math.floor(targetRate * 0.5));
+  for (let offset = 0; offset < samples.length; offset += chunkSamples) {
     if (signal?.aborted) {
       encoder.close();
       throw new DOMException('已取消导出', 'AbortError');
     }
     if (encodeError) throw encodeError;
-    const len = Math.min(chunkSamples, pcmFloat32.length - offset);
-    const slice = pcmFloat32.subarray(offset, offset + len);
+    const len = Math.min(chunkSamples, samples.length - offset);
+    const slice = samples.subarray(offset, offset + len);
     const audioData = new AudioData({
       format: 'f32',
-      sampleRate,
+      sampleRate: targetRate,
       numberOfFrames: len,
       numberOfChannels: 1,
-      timestamp: Math.round((offset * 1_000_000) / sampleRate),
+      timestamp: Math.round((offset * 1_000_000) / targetRate),
       data: new Float32Array(slice),
     });
     encoder.encode(audioData);
@@ -170,7 +218,7 @@ export async function encodePcmToM4aBlob(
     if (encoder.encodeQueueSize > 8) {
       await yieldToMainThread();
     }
-    onProgress?.(Math.min(96, Math.round(((offset + len) * 100) / pcmFloat32.length)));
+    onProgress?.(Math.min(96, Math.round(((offset + len) * 100) / samples.length)));
   }
 
   await encoder.flush();

@@ -1,6 +1,6 @@
 import { ArrayBufferTarget, Muxer } from 'mp4-muxer';
 import type { SessionWorkspacePayload, VideoExportOptions } from '../types/domain';
-import { parseWavBuffer } from './audioEncoders';
+import { parseWavBuffer, pickSupportedAacSampleRate, resampleFloat32Mono } from './audioEncoders';
 import {
   buildVideoTimeline,
   drawVideoFrame,
@@ -94,17 +94,10 @@ async function renderViaWebCodecs(
   }
 
   const parsedAudio = parseWavBuffer(wavBuffer);
-  const aacSupported =
-    typeof AudioEncoder !== 'undefined' &&
-    typeof AudioData !== 'undefined' &&
-    (await AudioEncoder.isConfigSupported({
-      codec: 'mp4a.40.2',
-      numberOfChannels: 1,
-      sampleRate: parsedAudio.sampleRate,
-      bitrate: 128_000,
-    })
-      .then((s) => Boolean(s.supported))
-      .catch(() => false));
+  const aacSampleRate = await pickSupportedAacSampleRate(parsedAudio.sampleRate);
+  const aacPcm = aacSampleRate
+    ? resampleFloat32Mono(parsedAudio.pcmFloat32, parsedAudio.sampleRate, aacSampleRate)
+    : null;
 
   const target = new ArrayBufferTarget();
   const muxer = new Muxer({
@@ -115,12 +108,12 @@ async function renderViaWebCodecs(
       height,
       frameRate: fps,
     },
-    ...(aacSupported
+    ...(aacSampleRate
       ? {
           audio: {
             codec: 'aac',
             numberOfChannels: 1,
-            sampleRate: parsedAudio.sampleRate,
+            sampleRate: aacSampleRate,
           },
         }
       : {}),
@@ -137,7 +130,7 @@ async function renderViaWebCodecs(
   videoEncoder.configure(videoCfg);
 
   let audioEncoder: AudioEncoder | null = null;
-  if (aacSupported) {
+  if (aacSampleRate) {
     audioEncoder = new AudioEncoder({
       output: (chunk, meta) => muxer.addAudioChunk(chunk, meta),
       error: (err) => {
@@ -147,7 +140,7 @@ async function renderViaWebCodecs(
     audioEncoder.configure({
       codec: 'mp4a.40.2',
       numberOfChannels: 1,
-      sampleRate: parsedAudio.sampleRate,
+      sampleRate: aacSampleRate,
       bitrate: 128_000,
     });
   }
@@ -160,7 +153,7 @@ async function renderViaWebCodecs(
 
   const totalFrames = Math.max(1, Math.ceil((timeline.durationMs / 1000) * fps));
   const frameDurationUs = Math.round(1_000_000 / fps);
-  const audioChunkSamples = Math.max(1024, Math.floor(parsedAudio.sampleRate * 0.5));
+  const audioChunkSamples = aacSampleRate ? Math.max(1024, Math.floor(aacSampleRate * 0.5)) : 8000;
   let audioCursor = 0;
 
   try {
@@ -191,20 +184,20 @@ async function renderViaWebCodecs(
       frame.close();
 
       // 交替推送音频块防止内存堆积
-      if (audioEncoder && audioCursor < parsedAudio.pcmFloat32.length) {
+      if (audioEncoder && aacSampleRate && aacPcm && audioCursor < aacPcm.length) {
         const targetSample = Math.min(
-          parsedAudio.pcmFloat32.length,
-          Math.floor(((timeMs + 500) / 1000) * parsedAudio.sampleRate)
+          aacPcm.length,
+          Math.floor(((timeMs + 500) / 1000) * aacSampleRate)
         );
         while (audioCursor < targetSample) {
-          const len = Math.min(audioChunkSamples, parsedAudio.pcmFloat32.length - audioCursor);
-          const slice = parsedAudio.pcmFloat32.subarray(audioCursor, audioCursor + len);
+          const len = Math.min(audioChunkSamples, aacPcm.length - audioCursor);
+          const slice = aacPcm.subarray(audioCursor, audioCursor + len);
           const ad = new AudioData({
             format: 'f32',
-            sampleRate: parsedAudio.sampleRate,
+            sampleRate: aacSampleRate,
             numberOfFrames: len,
             numberOfChannels: 1,
-            timestamp: Math.round((audioCursor * 1_000_000) / parsedAudio.sampleRate),
+            timestamp: Math.round((audioCursor * 1_000_000) / aacSampleRate),
             data: new Float32Array(slice),
           });
           audioEncoder.encode(ad);
@@ -227,16 +220,16 @@ async function renderViaWebCodecs(
       }
     }
 
-    if (audioEncoder && audioCursor < parsedAudio.pcmFloat32.length) {
-      while (audioCursor < parsedAudio.pcmFloat32.length) {
-        const len = Math.min(audioChunkSamples, parsedAudio.pcmFloat32.length - audioCursor);
-        const slice = parsedAudio.pcmFloat32.subarray(audioCursor, audioCursor + len);
+    if (audioEncoder && aacSampleRate && aacPcm && audioCursor < aacPcm.length) {
+      while (audioCursor < aacPcm.length) {
+        const len = Math.min(audioChunkSamples, aacPcm.length - audioCursor);
+        const slice = aacPcm.subarray(audioCursor, audioCursor + len);
         const ad = new AudioData({
           format: 'f32',
-          sampleRate: parsedAudio.sampleRate,
+          sampleRate: aacSampleRate,
           numberOfFrames: len,
           numberOfChannels: 1,
-          timestamp: Math.round((audioCursor * 1_000_000) / parsedAudio.sampleRate),
+          timestamp: Math.round((audioCursor * 1_000_000) / aacSampleRate),
           data: new Float32Array(slice),
         });
         audioEncoder.encode(ad);

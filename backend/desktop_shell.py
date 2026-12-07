@@ -21,6 +21,7 @@ import multiprocessing
 import os
 from pathlib import Path
 import secrets
+import shutil
 import signal
 import socket
 import subprocess
@@ -2000,12 +2001,28 @@ def main() -> None:
                 return None
             try:
                 src_path, default_name, _mime = media_svc.get_job_file(job_id)
+                if not src_path.is_file():
+                    return None
                 safe_name = Path(filename or default_name).name
+                ext = Path(safe_name).suffix.lower()
+                ext_labels = {
+                    ".mp3": "MP3 音频 (*.mp3)",
+                    ".wav": "WAV 音频 (*.wav)",
+                    ".m4a": "M4A 音频 (*.m4a)",
+                    ".mp4": "MP4 视频 (*.mp4)",
+                    ".webm": "WebM 视频 (*.webm)",
+                }
+                file_types = (
+                    (ext_labels[ext], "所有文件 (*.*)")
+                    if ext in ext_labels
+                    else ("所有文件 (*.*)",)
+                )
                 save_dialog = getattr(webview, "FileDialog", None)
                 dialog_type = save_dialog.SAVE if save_dialog is not None else getattr(webview, "SAVE_DIALOG", 30)
                 result = main_win.create_file_dialog(  # type: ignore[attr-defined]
                     dialog_type,
                     save_filename=safe_name,
+                    file_types=file_types,
                 )
                 target: str | None = None
                 if isinstance(result, str) and result.strip():
@@ -2015,10 +2032,13 @@ def main() -> None:
                 if not target:
                     return ""
                 out_path = Path(target)
+                if not out_path.suffix and ext:
+                    out_path = out_path.with_suffix(ext)
                 out_path.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src_path, out_path)
                 return str(out_path)
-            except Exception:
+            except Exception as exc:
+                print(f"[save_exported_media_job] error: {exc}", flush=True)
                 return None
 
         def quit_for_update(self) -> bool:

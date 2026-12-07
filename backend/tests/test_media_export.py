@@ -149,6 +149,17 @@ class MediaExportTests(unittest.TestCase):
             after = client.get(f"/api/v1/media-exports/{job_id}/download")
             self.assertEqual(after.status_code, 404)
 
+    def test_desktop_shell_has_shutil_and_aac_resample_guards(self):
+        import backend.desktop_shell as desktop_shell
+
+        self.assertTrue(hasattr(desktop_shell, "shutil"))
+        repo_root = Path(__file__).resolve().parents[2]
+        enc_src = (repo_root / "src" / "utils" / "audioEncoders.ts").read_text(encoding="utf-8")
+        store_src = (repo_root / "src" / "store" / "useAppStore.ts").read_text(encoding="utf-8")
+        self.assertIn("resampleFloat32Mono", enc_src)
+        self.assertIn("pickSupportedAacSampleRate", enc_src)
+        self.assertIn("savedPath === null", store_src)
+
 
 if __name__ == "__main__":
     unittest.main()

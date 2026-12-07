@@ -976,19 +976,30 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         case 'video-export':
           if (task.status === 'completed' && task.mediaJobId && !IS_MOCK_MODE) {
             const fname = task.mediaFilename || '课堂导出.mp4';
+            const jobId = task.mediaJobId;
             const bridge = getDesktopBridge();
-            if (bridge?.save_exported_media_job) {
-              void bridge.save_exported_media_job(fname, task.mediaJobId).then((saved) => {
-                if (saved) showNotice('info', `已保存：${fname}`);
-              });
-            } else {
+            const triggerDirectDownload = () => {
               const link = document.createElement('a');
-              link.href = `${window.location.origin}/api/v1/media-exports/${encodeURIComponent(task.mediaJobId)}/download`;
+              link.href = `${window.location.origin}/api/v1/media-exports/${encodeURIComponent(jobId)}/download`;
               link.download = fname;
               document.body.appendChild(link);
               link.click();
               link.remove();
+            };
+            if (bridge?.save_exported_media_job) {
+              void bridge.save_exported_media_job(fname, jobId).then((saved) => {
+                if (saved) {
+                  showNotice('info', `已保存：${fname}`);
+                  removeBackgroundTask(task.id);
+                } else if (saved === null) {
+                  triggerDirectDownload();
+                  showNotice('info', `已触发下载：${fname}`);
+                  removeBackgroundTask(task.id);
+                }
+              });
+              return;
             }
+            triggerDirectDownload();
           } else if (task.sessionId) {
             get().openNotesExportModal(task.sessionId, task.modalTab ?? 'notes');
           }
@@ -2263,20 +2274,22 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           stagedJobId = IS_MOCK_MODE ? undefined : result.jobId;
           if (bridge?.save_exported_media_job && !IS_MOCK_MODE) {
             const savedPath = await bridge.save_exported_media_job(finalFilename, result.jobId);
-            upsertBackgroundTask({
-              id: taskId,
-              kind: 'audio-export',
-              title: taskTitle,
-              detail: savedPath ? `已保存 ${finalFilename}` : 'WAV 已就绪，点击「查看」可再次保存',
-              status: 'completed',
-              percent: 100,
-              sessionId,
-              modalTab: 'media',
-              mediaJobId: result.jobId,
-              mediaFilename: finalFilename,
-            });
-            if (savedPath) showNotice('info', `已导出 ${finalFilename}`);
-            return;
+            if (savedPath !== null) {
+              upsertBackgroundTask({
+                id: taskId,
+                kind: 'audio-export',
+                title: taskTitle,
+                detail: savedPath ? `已保存 ${finalFilename}` : 'WAV 已就绪，点击「查看」可再次保存',
+                status: 'completed',
+                percent: 100,
+                sessionId,
+                modalTab: 'media',
+                mediaJobId: result.jobId,
+                mediaFilename: finalFilename,
+              });
+              if (savedPath) showNotice('info', `已导出 ${finalFilename}`);
+              return;
+            }
           }
           const wavBuf = await api.fetchExportedAudioBuffer(result, controller.signal);
           const wavBlob = new Blob([wavBuf], { type: 'audio/wav' });
@@ -2369,11 +2382,18 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           });
           stagedJobId = await stageBlobToBackend(outBlob, finalFilename, mimeType);
           const savedPath = await bridge.save_exported_media_job(finalFilename, stagedJobId);
+          if (savedPath === null) {
+            triggerBlobDownload(outBlob, finalFilename);
+          }
           upsertBackgroundTask({
             id: taskId,
             kind: 'audio-export',
             title: taskTitle,
-            detail: savedPath ? `已保存 ${finalFilename}` : `${extLabel} 已就绪，点击「查看」可再次保存`,
+            detail: savedPath
+              ? `已保存 ${finalFilename}`
+              : savedPath === null
+                ? `已导出 ${finalFilename}`
+                : `${extLabel} 已就绪，点击「查看」可再次保存`,
             status: 'completed',
             percent: 100,
             sessionId,
@@ -2381,7 +2401,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
             mediaJobId: stagedJobId,
             mediaFilename: finalFilename,
           });
-          if (savedPath) showNotice('info', `已导出 ${finalFilename}`);
+          if (savedPath || savedPath === null) showNotice('info', `已导出 ${finalFilename}`);
         } else if (androidBridge?.shareExportedFile) {
           const b64 = await blobToBase64(outBlob);
           androidBridge.shareExportedFile(finalFilename, mimeType, b64);
@@ -2543,13 +2563,25 @@ export const useAppStore = create<AppStoreState>((set, get) => {
             );
           }
           const savedPath = await bridge.save_exported_media_job(finalFilename, init.jobId);
+          if (savedPath === null) {
+            const url = URL.createObjectURL(rendered.blob);
+            const link = document.createElement('a');
+            link.href = url;
+            link.download = finalFilename;
+            document.body.appendChild(link);
+            link.click();
+            link.remove();
+            window.setTimeout(() => URL.revokeObjectURL(url), 6000);
+          }
           upsertBackgroundTask({
             id: taskId,
             kind: 'video-export',
             title: taskTitle,
             detail: savedPath
               ? `已保存 ${finalFilename}`
-              : '视频渲染完成，点击「查看」可再次保存',
+              : savedPath === null
+                ? `已导出 ${finalFilename}`
+                : '视频渲染完成，点击「查看」可再次保存',
             status: 'completed',
             percent: 100,
             sessionId,
@@ -2557,7 +2589,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
             mediaJobId: init.jobId,
             mediaFilename: finalFilename,
           });
-          if (savedPath) showNotice('info', `已导出视频 ${finalFilename}`);
+          if (savedPath || savedPath === null) showNotice('info', `已导出视频 ${finalFilename}`);
         } else if (androidBridge?.shareExportedFile) {
           const b64 = await blobToBase64(rendered.blob);
           androidBridge.shareExportedFile(finalFilename, rendered.mimeType, b64);
