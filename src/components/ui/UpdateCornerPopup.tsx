@@ -8,6 +8,7 @@ import {
   ExternalLink,
   FolderOpen,
   Loader2,
+  Minus,
   RefreshCw,
   ShieldCheck,
   X,
@@ -130,7 +131,7 @@ export const UpdateCornerPopup: React.FC = () => {
             </div>
           </div>
 
-          {!isBusy && (
+          {!isBusy ? (
             <button
               type="button"
               onClick={dismissUpdatePopup}
@@ -139,7 +140,17 @@ export const UpdateCornerPopup: React.FC = () => {
             >
               <X className="w-4 h-4" />
             </button>
-          )}
+          ) : status !== 'applying' ? (
+            <button
+              type="button"
+              onClick={dismissUpdatePopup}
+              aria-label="后台下载"
+              title="最小化到后台继续下载"
+              className="w-7 h-7 rounded-lg flex items-center justify-center text-[#8F959E] hover:text-[#1F2329] hover:bg-[#F2F3F5] transition-colors shrink-0 cursor-pointer"
+            >
+              <Minus className="w-4 h-4" />
+            </button>
+          ) : null}
         </div>
 
         {/* 正文区域：按状态切换，内容超长时内部滚动绝不撑破屏幕底部 */}
@@ -329,7 +340,7 @@ export const UpdateCornerPopup: React.FC = () => {
         isVisible ? 'opacity-100' : 'opacity-0 pointer-events-none'
       }`}
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget && !isBusy) {
+        if (e.target === e.currentTarget && status !== 'applying') {
           dismissUpdatePopup();
         }
       }}

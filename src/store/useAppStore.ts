@@ -5,6 +5,7 @@ let nextChatDraftPrefillSeq = 0;
 let nextAudioSeekSeq = 0;
 let nextStickyNoteJumpSeq = 0;
 let activeChatAbortController: AbortController | null = null;
+const activeMediaAbortControllers = new Map<string, AbortController>();
 import { resolveLocalAsrModelId } from '../constants/providers';
 import { AddonDownloadCancelled, api, ApiRequestError, IS_MOCK_MODE } from '../services/api';
 import { classroomSocket } from '../services/classroomSocket';
@@ -20,12 +21,16 @@ import type {
   Aec3AddonStatus,
   Aec3DownloadProgress,
   AppSettings,
+  AudioExportOptions,
   AudioImportProgress,
+  AudioImportTaskState,
+  BackgroundTaskItem,
   ChatArtifactItem,
   ChatMessage,
   ChatWorkflowStep,
   ClassSessionCard,
   ClassroomServerEvent,
+  FlashcardGenerationState,
   FlashcardItem,
   FolderItem,
   KnowledgeSegment,
@@ -40,10 +45,19 @@ import type {
   StickyNoteCreateInput,
   StickyNoteItem,
   StickyNotePatchInput,
+  StudyNoteGenerationState,
   UpdateCheckResult,
   UpdateDownloadProgress,
   UtterancePatch,
+  VideoExportOptions,
 } from '../types/domain';
+import { transcodeTo16kWavInBrowser } from '../utils/audioTranscode';
+import {
+  encodePcmToM4aBlob,
+  encodePcmToMp3Blob,
+  parseWavBuffer,
+} from '../utils/audioEncoders';
+import { renderClassroomVideo } from '../utils/videoExporter';
 import {
   computeCascadeStickyPosition,
   computeSessionTimestampClaims,
@@ -280,7 +294,7 @@ interface AppStoreState {
   notesExportModal: {
     open: boolean;
     sessionId: string | null;
-    initialTab: 'notes' | 'flashcards' | 'export';
+    initialTab: 'notes' | 'flashcards' | 'export' | 'media';
   };
   importAudioModalOpen: boolean;
   audioPlayback: {
@@ -321,12 +335,33 @@ interface AppStoreState {
   qaSandboxDownloadProgress: Aec3DownloadProgress | null;
   appUpdate: AppUpdateState;
 
+  // 后台非阻塞任务队列与持久化进度状态
+  backgroundTasks: BackgroundTaskItem[];
+  localAsrDownloads: Record<string, OpenCodeDownloadProgress>;
+  localAsrCatalogVersion: number;
+  noteGenerationBySession: Record<string, StudyNoteGenerationState>;
+  flashcardGenerationBySession: Record<string, FlashcardGenerationState>;
+  sessionNotesById: Record<string, SessionStudyNote>;
+  sessionFlashcardsById: Record<string, FlashcardItem[]>;
+  exportingBySession: Record<string, boolean>;
+  audioImportState: AudioImportTaskState;
+
   // Actions
   initialize: () => Promise<void>;
   setSettingsOpen: (open: boolean, tab?: 'llm' | 'routing' | 'asr' | 'advanced' | 'general') => void;
   setCurrentFolderId: (folderId: string | null) => void;
   showNotice: (kind: 'info' | 'error', message: string) => void;
   clearNotice: () => void;
+  dismissBackgroundTask: (id: string) => void;
+  clearFinishedBackgroundTasks: () => void;
+  openBackgroundTaskTarget: (task: BackgroundTaskItem) => void;
+  startLocalAsrModelDownload: (
+    item: { id: string; name: string; expectedBytes: number },
+    targetBaseDir?: string
+  ) => Promise<void>;
+  startStudyNoteGeneration: (sessionId: string) => Promise<void>;
+  startFlashcardsGeneration: (sessionId: string) => Promise<void>;
+  startBackgroundAudioImport: (file: File, title: string) => Promise<void>;
 
   ensureBuiltinAsrReady: () => Promise<boolean>;
   confirmAddonDownload: (targetBaseDir?: string) => Promise<void>;
@@ -378,9 +413,12 @@ interface AppStoreState {
 
   openNotesExportModal: (
     sessionId?: string,
-    initialTab?: 'notes' | 'flashcards' | 'export'
+    initialTab?: 'notes' | 'flashcards' | 'export' | 'media'
   ) => void;
   closeNotesExportModal: () => void;
+  startBackgroundAudioExport: (sessionId: string, options: AudioExportOptions) => Promise<void>;
+  startBackgroundVideoExport: (sessionId: string, options: VideoExportOptions) => Promise<void>;
+  cancelBackgroundTask: (taskId: string) => void;
   streamGenerateStudyNote: (
     sessionId: string,
     callbacks?: {
@@ -510,6 +548,63 @@ export const useAppStore = create<AppStoreState>((set, get) => {
 
   const showNotice = (kind: 'info' | 'error', message: string) => {
     set({ notice: { id: Date.now(), kind, message } });
+  };
+
+  const upsertBackgroundTask = (
+    patch: Omit<BackgroundTaskItem, 'createdAt' | 'updatedAt'>
+  ) => {
+    const now = Date.now();
+    set((state) => {
+      const existing = state.backgroundTasks.find((t) => t.id === patch.id);
+      const nextItem: BackgroundTaskItem = {
+        ...patch,
+        createdAt: existing?.createdAt ?? now,
+        updatedAt: now,
+      };
+      const rest = state.backgroundTasks.filter((t) => t.id !== patch.id);
+      const combined = [nextItem, ...rest].sort((a, b) => {
+        if (a.status === 'running' && b.status !== 'running') return -1;
+        if (a.status !== 'running' && b.status === 'running') return 1;
+        return b.updatedAt - a.updatedAt;
+      });
+      return { backgroundTasks: combined };
+    });
+  };
+
+  const removeBackgroundTask = (id: string) => {
+    set((state) => ({
+      backgroundTasks: state.backgroundTasks.filter((t) => t.id !== id),
+    }));
+  };
+
+  const describeLocalStage = (stage?: OpenCodeDownloadProgress['stage']): string => {
+    switch (stage) {
+      case 'connecting':
+        return '正在连接魔搭镜像源...';
+      case 'downloading':
+        return '正在下载模型文件...';
+      case 'verifying':
+        return '正在校验并准备模型...';
+      case 'starting':
+        return '正在初始化语音引擎...';
+      case 'ready':
+        return '已下载并就绪';
+      default:
+        return '准备下载...';
+    }
+  };
+
+  const describeImportStage = (stage?: AudioImportProgress['stage']): string => {
+    switch (stage) {
+      case 'decoding':
+        return '正在提取并重采样课堂音轨...';
+      case 'transcribing':
+        return '正在流式语音转写并记录时间轴...';
+      case 'refining':
+        return '正在执行顺句清洗、知识分段与重点词标注...';
+      default:
+        return '准备处理音视频文件...';
+    }
   };
 
   const guardFirstDualTalk = async (
@@ -765,6 +860,20 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     qaSandboxStatus: null,
     qaSandboxDownloading: false,
     qaSandboxDownloadProgress: null,
+    backgroundTasks: [],
+    localAsrDownloads: {},
+    localAsrCatalogVersion: 0,
+    noteGenerationBySession: {},
+    flashcardGenerationBySession: {},
+    sessionNotesById: {},
+    sessionFlashcardsById: {},
+    exportingBySession: {},
+    audioImportState: {
+      running: false,
+      fileName: '',
+      title: '',
+      progress: null,
+    },
     appUpdate: {
       status: 'idle',
       popupVisible: false,
@@ -816,6 +925,170 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     setCurrentFolderId: (folderId) => set({ currentFolderId: folderId }),
     showNotice,
     clearNotice: () => set({ notice: null }),
+
+    dismissBackgroundTask: (id) => {
+      activeMediaAbortControllers.get(id)?.abort();
+      activeMediaAbortControllers.delete(id);
+      const item = get().backgroundTasks.find((t) => t.id === id);
+      if (item?.mediaJobId) {
+        void api.deleteMediaExportJob(item.mediaJobId);
+      }
+      removeBackgroundTask(id);
+    },
+
+    cancelBackgroundTask: (id) => {
+      const controller = activeMediaAbortControllers.get(id);
+      if (controller) {
+        controller.abort();
+        activeMediaAbortControllers.delete(id);
+      }
+      removeBackgroundTask(id);
+      showNotice('info', '已取消该后台导出任务');
+    },
+
+    clearFinishedBackgroundTasks: () => {
+      const finished = get().backgroundTasks.filter((t) => t.status !== 'running');
+      for (const item of finished) {
+        if (item.mediaJobId) {
+          void api.deleteMediaExportJob(item.mediaJobId);
+        }
+      }
+      set((state) => ({
+        backgroundTasks: state.backgroundTasks.filter((t) => t.status === 'running'),
+      }));
+    },
+
+    openBackgroundTaskTarget: (task) => {
+      switch (task.kind) {
+        case 'asr-model-download':
+          get().setSettingsOpen(true, 'asr');
+          break;
+        case 'aec3-download':
+          get().setSettingsOpen(true, 'general');
+          break;
+        case 'qa-sandbox-install':
+          get().setSettingsOpen(true, 'advanced');
+          break;
+        case 'study-note':
+        case 'flashcards':
+        case 'export':
+        case 'audio-export':
+        case 'video-export':
+          if (task.status === 'completed' && task.mediaJobId && !IS_MOCK_MODE) {
+            const fname = task.mediaFilename || '课堂导出.mp4';
+            const bridge = getDesktopBridge();
+            if (bridge?.save_exported_media_job) {
+              void bridge.save_exported_media_job(fname, task.mediaJobId).then((saved) => {
+                if (saved) showNotice('info', `已保存：${fname}`);
+              });
+            } else {
+              const link = document.createElement('a');
+              link.href = `${window.location.origin}/api/v1/media-exports/${encodeURIComponent(task.mediaJobId)}/download`;
+              link.download = fname;
+              document.body.appendChild(link);
+              link.click();
+              link.remove();
+            }
+          } else if (task.sessionId) {
+            get().openNotesExportModal(task.sessionId, task.modalTab ?? 'notes');
+          }
+          break;
+        case 'audio-import':
+          if (task.status === 'completed' && task.sessionId) {
+            void get().openClassroom(task.sessionId);
+          } else {
+            set({ importAudioModalOpen: true });
+          }
+          break;
+        case 'app-update':
+          set((state) => ({
+            appUpdate: { ...state.appUpdate, popupVisible: true },
+          }));
+          break;
+      }
+      if (task.status === 'completed') {
+        removeBackgroundTask(task.id);
+      }
+    },
+
+    startLocalAsrModelDownload: async (item, targetBaseDir) => {
+      if (get().localAsrDownloads[item.id]) return;
+      const initialProgress: OpenCodeDownloadProgress = {
+        stage: 'connecting',
+        downloadedBytes: 0,
+        totalBytes: item.expectedBytes,
+        percent: 0,
+      };
+      set((state) => ({
+        localAsrDownloads: {
+          ...state.localAsrDownloads,
+          [item.id]: initialProgress,
+        },
+      }));
+      upsertBackgroundTask({
+        id: `asr-dl:${item.id}`,
+        kind: 'asr-model-download',
+        title: `下载 ${item.name}`,
+        detail: describeLocalStage('connecting'),
+        status: 'running',
+        percent: 0,
+        modelId: item.id,
+      });
+
+      try {
+        await api.streamDownloadLocalAsrModel(item.id, targetBaseDir, (next) => {
+          set((state) => ({
+            localAsrDownloads: {
+              ...state.localAsrDownloads,
+              [item.id]: next,
+            },
+          }));
+          upsertBackgroundTask({
+            id: `asr-dl:${item.id}`,
+            kind: 'asr-model-download',
+            title: `下载 ${item.name}`,
+            detail: describeLocalStage(next.stage),
+            status: 'running',
+            percent: next.percent,
+            modelId: item.id,
+          });
+        });
+        set((state) => {
+          const nextMap = { ...state.localAsrDownloads };
+          delete nextMap[item.id];
+          return {
+            localAsrDownloads: nextMap,
+            localAsrCatalogVersion: state.localAsrCatalogVersion + 1,
+          };
+        });
+        upsertBackgroundTask({
+          id: `asr-dl:${item.id}`,
+          kind: 'asr-model-download',
+          title: `下载 ${item.name}`,
+          detail: '已下载并就绪，可在语音设置中切换使用',
+          status: 'completed',
+          percent: 100,
+          modelId: item.id,
+        });
+        showNotice('info', `「${item.name}」已下载并就绪`);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : `下载「${item.name}」失败，请重试`;
+        set((state) => {
+          const nextMap = { ...state.localAsrDownloads };
+          delete nextMap[item.id];
+          return { localAsrDownloads: nextMap };
+        });
+        upsertBackgroundTask({
+          id: `asr-dl:${item.id}`,
+          kind: 'asr-model-download',
+          title: `下载 ${item.name}`,
+          detail: msg,
+          status: 'error',
+          modelId: item.id,
+        });
+        showNotice('error', msg);
+      }
+    },
 
     refreshAec3AddonStatus: async () => {
       const status = await api.getAec3AddonStatus();
@@ -875,52 +1148,155 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       const settings = get().settings;
       const providerId = settings?.selectedAsrProviderId ?? 'builtin-free-asr';
       const modelId = resolveLocalAsrModelId(providerId);
-      set({
+      const modelDisplayName =
+        settings?.asrProviders[providerId]?.name ?? '本地语音识别模型';
+      const initialProgress: OpenCodeDownloadProgress = {
+        stage: 'connecting',
+        downloadedBytes: 0,
+        totalBytes: 0,
+        percent: 0,
+      };
+      set((state) => ({
         addonDownload: { addon, stage: 'downloading' },
-        addonDownloadProgress: null,
+        addonDownloadProgress: initialProgress,
+        localAsrDownloads: {
+          ...state.localAsrDownloads,
+          [modelId]: initialProgress,
+        },
+      }));
+      upsertBackgroundTask({
+        id: `asr-dl:${modelId}`,
+        kind: 'asr-model-download',
+        title: `下载 ${modelDisplayName}`,
+        detail: describeLocalStage('connecting'),
+        status: 'running',
+        percent: 0,
+        modelId,
       });
+
       try {
         await api.streamDownloadBuiltinAsr(
           (progress) => {
-            set({ addonDownloadProgress: progress });
+            set((state) => ({
+              addonDownloadProgress:
+                state.addonDownload.stage === 'downloading' ? progress : state.addonDownloadProgress,
+              localAsrDownloads: {
+                ...state.localAsrDownloads,
+                [modelId]: progress,
+              },
+            }));
+            upsertBackgroundTask({
+              id: `asr-dl:${modelId}`,
+              kind: 'asr-model-download',
+              title: `下载 ${modelDisplayName}`,
+              detail: describeLocalStage(progress.stage),
+              status: 'running',
+              percent: progress.percent,
+              modelId,
+            });
           },
           { modelId, targetBaseDir }
         );
-        finishDownloadPrompt(true);
-      } catch (err) {
-        set({
-          addonDownload: { addon, stage: 'confirm' },
-          addonDownloadProgress: null,
+        set((state) => {
+          const nextMap = { ...state.localAsrDownloads };
+          delete nextMap[modelId];
+          return {
+            localAsrDownloads: nextMap,
+            localAsrCatalogVersion: state.localAsrCatalogVersion + 1,
+          };
         });
-        showNotice(
-          'error',
-          err instanceof Error ? err.message : '本地语音模型下载失败，请重试'
-        );
+        const stillOpenInModal = get().addonDownload.stage === 'downloading';
+        if (stillOpenInModal) {
+          finishDownloadPrompt(true);
+          removeBackgroundTask(`asr-dl:${modelId}`);
+        } else {
+          upsertBackgroundTask({
+            id: `asr-dl:${modelId}`,
+            kind: 'asr-model-download',
+            title: `下载 ${modelDisplayName}`,
+            detail: '已下载并就绪，现在可以开始录音转写',
+            status: 'completed',
+            percent: 100,
+            modelId,
+          });
+          showNotice('info', `「${modelDisplayName}」已在后台下载完成并就绪`);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '本地语音模型下载失败，请重试';
+        const stillOpenInModal = get().addonDownload.stage === 'downloading';
+        set((state) => {
+          const nextMap = { ...state.localAsrDownloads };
+          delete nextMap[modelId];
+          return {
+            localAsrDownloads: nextMap,
+            ...(stillOpenInModal
+              ? {
+                  addonDownload: { addon, stage: 'confirm' as const },
+                  addonDownloadProgress: null,
+                }
+              : {}),
+          };
+        });
+        upsertBackgroundTask({
+          id: `asr-dl:${modelId}`,
+          kind: 'asr-model-download',
+          title: `下载 ${modelDisplayName}`,
+          detail: msg,
+          status: 'error',
+          modelId,
+        });
+        showNotice('error', msg);
       }
     },
 
     closeAddonDownload: () => {
       const { stage } = get().addonDownload;
-      if (stage !== 'confirm') return;
+      if (stage === 'closed') return;
+      if (stage === 'downloading') {
+        finishDownloadPrompt(false);
+        showNotice('info', '模型已转为后台下载，完成后可直接开始录音');
+        return;
+      }
       finishDownloadPrompt(false);
     },
 
     confirmDownloadAec3Modal: async () => {
       if (get().aec3Downloading) return;
+      const initialProgress: Aec3DownloadProgress = {
+        stage: 'connecting',
+        downloadedBytes: 0,
+        totalBytes: 309218,
+        percent: 2,
+      };
       set({
         aec3Downloading: true,
-        aec3DownloadProgress: {
-          stage: 'connecting',
-          downloadedBytes: 0,
-          totalBytes: 309218,
-          percent: 2,
-        },
+        aec3DownloadProgress: initialProgress,
+      });
+      upsertBackgroundTask({
+        id: 'aec3-download',
+        kind: 'aec3-download',
+        title: '下载 WebRTC AEC3 组件',
+        detail: '正在连接组件源...',
+        status: 'running',
+        percent: 2,
       });
       try {
         const status = await api.streamDownloadAec3Addon((progress) => {
           set({ aec3DownloadProgress: progress });
+          upsertBackgroundTask({
+            id: 'aec3-download',
+            kind: 'aec3-download',
+            title: '下载 WebRTC AEC3 组件',
+            detail:
+              progress.stage === 'verifying'
+                ? '正在校验组件并写入本地...'
+                : '正在下载回声消除模块...',
+            status: 'running',
+            percent: progress.percent,
+          });
         });
         const continuation = pendingDualTalkContinuation;
+        const wasModalOpen = get().aec3Modal.open;
         pendingDualTalkContinuation = null;
         set({
           aec3Addon: status,
@@ -933,16 +1309,33 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           enableWebrtcAec3: true,
           aec3PromptDismissed: true,
         }));
+        if (wasModalOpen) {
+          removeBackgroundTask('aec3-download');
+        } else {
+          upsertBackgroundTask({
+            id: 'aec3-download',
+            kind: 'aec3-download',
+            title: '下载 WebRTC AEC3 组件',
+            detail: '已下载并启用回声消除',
+            status: 'completed',
+            percent: 100,
+          });
+        }
         showNotice('info', 'WebRTC AEC3 回声消除组件已下载并启用');
         if (continuation) {
           await continuation();
         }
       } catch (err) {
+        const msg = err instanceof Error ? err.message : '下载 WebRTC AEC3 组件失败';
         set({ aec3Downloading: false, aec3DownloadProgress: null });
-        showNotice(
-          'error',
-          err instanceof Error ? err.message : '下载 WebRTC AEC3 组件失败'
-        );
+        upsertBackgroundTask({
+          id: 'aec3-download',
+          kind: 'aec3-download',
+          title: '下载 WebRTC AEC3 组件',
+          detail: msg,
+          status: 'error',
+        });
+        showNotice('error', msg);
       }
     },
 
@@ -963,9 +1356,28 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           percent: 5,
         },
       });
+      upsertBackgroundTask({
+        id: 'qa-sandbox-install',
+        kind: 'qa-sandbox-install',
+        title: '安装 AI 沙盒绘图运行时',
+        detail: '正在连接组件源...',
+        status: 'running',
+        percent: 5,
+      });
       try {
         await api.streamDownloadQaSandbox((progress) => {
           set({ qaSandboxDownloadProgress: progress });
+          upsertBackgroundTask({
+            id: 'qa-sandbox-install',
+            kind: 'qa-sandbox-install',
+            title: '安装 AI 沙盒绘图运行时',
+            detail:
+              progress.stage === 'verifying'
+                ? '正在解压配置沙盒环境...'
+                : '正在下载轻量沙盒运行时...',
+            status: 'running',
+            percent: progress.percent,
+          });
         });
         const fresh = await api.getQaSandboxStatus();
         set({
@@ -973,13 +1385,27 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           qaSandboxDownloading: false,
           qaSandboxDownloadProgress: null,
         });
+        upsertBackgroundTask({
+          id: 'qa-sandbox-install',
+          kind: 'qa-sandbox-install',
+          title: '安装 AI 沙盒绘图运行时',
+          detail: '沙盒文档与绘图运行时已就绪',
+          status: 'completed',
+          percent: 100,
+        });
         showNotice('info', '沙盒文档与绘图运行时已就绪');
       } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : '安装沙盒运行时失败，请检查网络或配置 Docker';
         set({ qaSandboxDownloading: false, qaSandboxDownloadProgress: null });
-        showNotice(
-          'error',
-          err instanceof Error ? err.message : '安装沙盒运行时失败，请检查网络或配置 Docker'
-        );
+        upsertBackgroundTask({
+          id: 'qa-sandbox-install',
+          kind: 'qa-sandbox-install',
+          title: '安装 AI 沙盒绘图运行时',
+          detail: msg,
+          status: 'error',
+        });
+        showNotice('error', msg);
       }
     },
 
@@ -1002,12 +1428,15 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     },
 
     closeAec3Modal: () => {
-      if (get().aec3Downloading) return;
       pendingDualTalkContinuation = null;
+      const wasDownloading = get().aec3Downloading;
       set({
         aec3Modal: { open: false, mode: 'enable-setting' },
-        aec3DownloadProgress: null,
+        ...(wasDownloading ? {} : { aec3DownloadProgress: null }),
       });
+      if (wasDownloading) {
+        showNotice('info', 'WebRTC AEC3 组件已转为后台下载');
+      }
     },
 
     setMicChannel: async (patch) => {
@@ -1750,33 +2179,713 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       });
     },
 
+    startBackgroundAudioExport: async (sessionId, options) => {
+      const taskId = `audio-export:${sessionId}`;
+      if (activeMediaAbortControllers.has(taskId)) {
+        showNotice('info', '该课堂已有音频导出正在后台处理中');
+        return;
+      }
+      const controller = new AbortController();
+      activeMediaAbortControllers.set(taskId, controller);
+      const sessionTitle =
+        (get().activeSession?.id === sessionId
+          ? get().activeSession?.title
+          : get().sessions.find((s) => s.id === sessionId)?.title) ?? '课堂录音';
+      const extLabel = options.format.toUpperCase();
+      const taskTitle = `${options.denoise ? '降噪' : '原声'}音频 (${extLabel}) · ${sessionTitle}`;
+
+      upsertBackgroundTask({
+        id: taskId,
+        kind: 'audio-export',
+        title: taskTitle,
+        detail: options.denoise ? '正在准备 GTCRN 降噪与音频流...' : '正在读取完整课堂录音...',
+        status: 'running',
+        percent: 2,
+        sessionId,
+        modalTab: 'media',
+      });
+
+      const triggerBlobDownload = (blob: Blob, filename: string) => {
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = filename;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+      };
+
+      const stageBlobToBackend = async (blob: Blob, filename: string, mimeType: string): Promise<string> => {
+        const init = await api.initMediaExportUpload(filename, mimeType);
+        const sliceSize = 2 * 1024 * 1024;
+        for (let offset = 0; offset < blob.size; offset += sliceSize) {
+          if (controller.signal.aborted) {
+            void api.deleteMediaExportJob(init.jobId);
+            throw new DOMException('已取消导出', 'AbortError');
+          }
+          await api.uploadMediaExportChunk(
+            init.jobId,
+            blob.slice(offset, Math.min(blob.size, offset + sliceSize)),
+            controller.signal
+          );
+        }
+        return init.jobId;
+      };
+
+      let stagedJobId: string | undefined;
+      try {
+        const result = await api.streamExportSessionAudio(
+          sessionId,
+          options.denoise,
+          (info) => {
+            const weight = options.format === 'wav' ? 0.96 : 0.45;
+            upsertBackgroundTask({
+              id: taskId,
+              kind: 'audio-export',
+              title: taskTitle,
+              detail: info.message,
+              status: 'running',
+              percent: Math.min(96, Math.max(2, Math.round(info.percent * weight))),
+              sessionId,
+              modalTab: 'media',
+            });
+          },
+          controller.signal
+        );
+
+        const safeStem = result.filename.replace(/\.wav$/i, '');
+        const finalFilename = `${safeStem}.${options.format}`;
+        const bridge = getDesktopBridge();
+        const androidBridge = getAndroidBridge();
+
+        if (options.format === 'wav') {
+          stagedJobId = IS_MOCK_MODE ? undefined : result.jobId;
+          if (bridge?.save_exported_media_job && !IS_MOCK_MODE) {
+            const savedPath = await bridge.save_exported_media_job(finalFilename, result.jobId);
+            upsertBackgroundTask({
+              id: taskId,
+              kind: 'audio-export',
+              title: taskTitle,
+              detail: savedPath ? `已保存 ${finalFilename}` : 'WAV 已就绪，点击「查看」可再次保存',
+              status: 'completed',
+              percent: 100,
+              sessionId,
+              modalTab: 'media',
+              mediaJobId: result.jobId,
+              mediaFilename: finalFilename,
+            });
+            if (savedPath) showNotice('info', `已导出 ${finalFilename}`);
+            return;
+          }
+          const wavBuf = await api.fetchExportedAudioBuffer(result, controller.signal);
+          const wavBlob = new Blob([wavBuf], { type: 'audio/wav' });
+          if (androidBridge?.shareExportedFile) {
+            const b64 = await blobToBase64(wavBlob);
+            androidBridge.shareExportedFile(finalFilename, 'audio/wav', b64);
+          } else {
+            triggerBlobDownload(wavBlob, finalFilename);
+          }
+          upsertBackgroundTask({
+            id: taskId,
+            kind: 'audio-export',
+            title: taskTitle,
+            detail: `已导出 ${finalFilename}`,
+            status: 'completed',
+            percent: 100,
+            sessionId,
+            modalTab: 'media',
+            mediaJobId: IS_MOCK_MODE ? undefined : result.jobId,
+            mediaFilename: finalFilename,
+          });
+          showNotice('info', `已导出 ${finalFilename}`);
+          return;
+        }
+
+        // MP3 或 M4A：读取后端（原声/降噪）WAV 后在前端轻量分片编码
+        upsertBackgroundTask({
+          id: taskId,
+          kind: 'audio-export',
+          title: taskTitle,
+          detail: `正在编码 ${extLabel} 音频...`,
+          status: 'running',
+          percent: 48,
+          sessionId,
+          modalTab: 'media',
+        });
+        const wavBuf = await api.fetchExportedAudioBuffer(result, controller.signal);
+        void api.deleteMediaExportJob(result.jobId);
+        const parsed = parseWavBuffer(wavBuf);
+
+        const outBlob =
+          options.format === 'mp3'
+            ? await encodePcmToMp3Blob(
+                parsed.pcmInt16,
+                parsed.sampleRate,
+                128,
+                (pct) => {
+                  upsertBackgroundTask({
+                    id: taskId,
+                    kind: 'audio-export',
+                    title: taskTitle,
+                    detail: `正在编码 MP3 (${pct}%)...`,
+                    status: 'running',
+                    percent: Math.min(94, 50 + Math.round(pct * 0.44)),
+                    sessionId,
+                    modalTab: 'media',
+                  });
+                },
+                controller.signal
+              )
+            : await encodePcmToM4aBlob(
+                parsed.pcmFloat32,
+                parsed.sampleRate,
+                (pct) => {
+                  upsertBackgroundTask({
+                    id: taskId,
+                    kind: 'audio-export',
+                    title: taskTitle,
+                    detail: `正在编码 M4A (${pct}%)...`,
+                    status: 'running',
+                    percent: Math.min(94, 50 + Math.round(pct * 0.44)),
+                    sessionId,
+                    modalTab: 'media',
+                  });
+                },
+                controller.signal
+              );
+
+        const mimeType = options.format === 'mp3' ? 'audio/mpeg' : 'audio/mp4';
+        if (bridge?.save_exported_media_job && !IS_MOCK_MODE) {
+          upsertBackgroundTask({
+            id: taskId,
+            kind: 'audio-export',
+            title: taskTitle,
+            detail: '正在准备系统保存文件...',
+            status: 'running',
+            percent: 96,
+            sessionId,
+            modalTab: 'media',
+          });
+          stagedJobId = await stageBlobToBackend(outBlob, finalFilename, mimeType);
+          const savedPath = await bridge.save_exported_media_job(finalFilename, stagedJobId);
+          upsertBackgroundTask({
+            id: taskId,
+            kind: 'audio-export',
+            title: taskTitle,
+            detail: savedPath ? `已保存 ${finalFilename}` : `${extLabel} 已就绪，点击「查看」可再次保存`,
+            status: 'completed',
+            percent: 100,
+            sessionId,
+            modalTab: 'media',
+            mediaJobId: stagedJobId,
+            mediaFilename: finalFilename,
+          });
+          if (savedPath) showNotice('info', `已导出 ${finalFilename}`);
+        } else if (androidBridge?.shareExportedFile) {
+          const b64 = await blobToBase64(outBlob);
+          androidBridge.shareExportedFile(finalFilename, mimeType, b64);
+          upsertBackgroundTask({
+            id: taskId,
+            kind: 'audio-export',
+            title: taskTitle,
+            detail: `已导出 ${finalFilename}`,
+            status: 'completed',
+            percent: 100,
+            sessionId,
+            modalTab: 'media',
+          });
+          showNotice('info', `已导出 ${finalFilename}`);
+        } else {
+          triggerBlobDownload(outBlob, finalFilename);
+          upsertBackgroundTask({
+            id: taskId,
+            kind: 'audio-export',
+            title: taskTitle,
+            detail: `已导出 ${finalFilename}`,
+            status: 'completed',
+            percent: 100,
+            sessionId,
+            modalTab: 'media',
+          });
+          showNotice('info', `已导出 ${finalFilename}`);
+        }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          if (stagedJobId) void api.deleteMediaExportJob(stagedJobId);
+          return;
+        }
+        const msg = err instanceof Error ? err.message : '音频导出失败';
+        upsertBackgroundTask({
+          id: taskId,
+          kind: 'audio-export',
+          title: taskTitle,
+          detail: msg,
+          status: 'error',
+          sessionId,
+          modalTab: 'media',
+        });
+        showNotice('error', msg);
+      } finally {
+        activeMediaAbortControllers.delete(taskId);
+      }
+    },
+
+    startBackgroundVideoExport: async (sessionId, options) => {
+      const taskId = `video-export:${sessionId}`;
+      if (activeMediaAbortControllers.has(taskId)) {
+        showNotice('info', '该课堂已有视频渲染任务在后台运行中');
+        return;
+      }
+      const controller = new AbortController();
+      activeMediaAbortControllers.set(taskId, controller);
+      const sessionTitle =
+        (get().activeSession?.id === sessionId
+          ? get().activeSession?.title
+          : get().sessions.find((s) => s.id === sessionId)?.title) ?? '课堂回放';
+      const taskTitle = `生成课堂视频 (${options.aspectRatio}) · ${sessionTitle}`;
+
+      upsertBackgroundTask({
+        id: taskId,
+        kind: 'video-export',
+        title: taskTitle,
+        detail: options.denoiseAudio
+          ? '正在获取课堂数据并执行降噪准备...'
+          : '正在获取课堂数据与完整录音...',
+        status: 'running',
+        percent: 2,
+        sessionId,
+        modalTab: 'media',
+      });
+
+      let stagedJobId: string | undefined;
+      try {
+        const [ws, audioResult] = await Promise.all([
+          api.getSessionWorkspace(sessionId),
+          api.streamExportSessionAudio(
+            sessionId,
+            options.denoiseAudio,
+            (info) => {
+              upsertBackgroundTask({
+                id: taskId,
+                kind: 'video-export',
+                title: taskTitle,
+                detail: info.message,
+                status: 'running',
+                percent: Math.min(22, Math.max(2, Math.round(info.percent * 0.2))),
+                sessionId,
+                modalTab: 'media',
+              });
+            },
+            controller.signal
+          ),
+        ]);
+
+        const wavBuf = await api.fetchExportedAudioBuffer(audioResult, controller.signal);
+        void api.deleteMediaExportJob(audioResult.jobId);
+
+        const rendered = await renderClassroomVideo({
+          workspace: ws,
+          wavBuffer: wavBuf,
+          options,
+          signal: controller.signal,
+          onProgress: (rp) => {
+            const overall =
+              rp.stage === 'preparing'
+                ? 24
+                : rp.stage === 'muxing'
+                  ? 93 + Math.round((rp.percent - 97) * 1.2)
+                  : 24 + Math.round(rp.percent * 0.68);
+            const detailText =
+              rp.stage === 'muxing'
+                ? '正在封装 MP4 视频轨道与音轨...'
+                : `正在离线渲染 ${rp.currentFrame}/${rp.totalFrames} 帧 (${options.aspectRatio})...`;
+            upsertBackgroundTask({
+              id: taskId,
+              kind: 'video-export',
+              title: taskTitle,
+              detail: detailText,
+              status: 'running',
+              percent: Math.min(96, Math.max(24, overall)),
+              sessionId,
+              modalTab: 'media',
+            });
+          },
+        });
+
+        const safeStem = (ws.session.title || '课堂视频').replace(/[\\/:*?"<>|]/g, '_');
+        const finalFilename = `${safeStem}-${options.aspectRatio.replace(':', 'x')}.${rendered.extension}`;
+        const bridge = getDesktopBridge();
+        const androidBridge = getAndroidBridge();
+
+        if (bridge?.save_exported_media_job && !IS_MOCK_MODE) {
+          upsertBackgroundTask({
+            id: taskId,
+            kind: 'video-export',
+            title: taskTitle,
+            detail: '正在分片写入本地导出缓存...',
+            status: 'running',
+            percent: 97,
+            sessionId,
+            modalTab: 'media',
+          });
+          const init = await api.initMediaExportUpload(finalFilename, rendered.mimeType);
+          stagedJobId = init.jobId;
+          const sliceSize = 2 * 1024 * 1024;
+          for (let off = 0; off < rendered.blob.size; off += sliceSize) {
+            if (controller.signal.aborted) {
+              throw new DOMException('已取消导出', 'AbortError');
+            }
+            await api.uploadMediaExportChunk(
+              init.jobId,
+              rendered.blob.slice(off, Math.min(rendered.blob.size, off + sliceSize)),
+              controller.signal
+            );
+          }
+          const savedPath = await bridge.save_exported_media_job(finalFilename, init.jobId);
+          upsertBackgroundTask({
+            id: taskId,
+            kind: 'video-export',
+            title: taskTitle,
+            detail: savedPath
+              ? `已保存 ${finalFilename}`
+              : '视频渲染完成，点击「查看」可再次保存',
+            status: 'completed',
+            percent: 100,
+            sessionId,
+            modalTab: 'media',
+            mediaJobId: init.jobId,
+            mediaFilename: finalFilename,
+          });
+          if (savedPath) showNotice('info', `已导出视频 ${finalFilename}`);
+        } else if (androidBridge?.shareExportedFile) {
+          const b64 = await blobToBase64(rendered.blob);
+          androidBridge.shareExportedFile(finalFilename, rendered.mimeType, b64);
+          upsertBackgroundTask({
+            id: taskId,
+            kind: 'video-export',
+            title: taskTitle,
+            detail: `已导出 ${finalFilename}`,
+            status: 'completed',
+            percent: 100,
+            sessionId,
+            modalTab: 'media',
+          });
+          showNotice('info', `已导出视频 ${finalFilename}`);
+        } else {
+          const url = URL.createObjectURL(rendered.blob);
+          const link = document.createElement('a');
+          link.href = url;
+          link.download = finalFilename;
+          document.body.appendChild(link);
+          link.click();
+          link.remove();
+          window.setTimeout(() => URL.revokeObjectURL(url), 6000);
+          upsertBackgroundTask({
+            id: taskId,
+            kind: 'video-export',
+            title: taskTitle,
+            detail: `已导出 ${finalFilename}`,
+            status: 'completed',
+            percent: 100,
+            sessionId,
+            modalTab: 'media',
+          });
+          showNotice('info', `已导出视频 ${finalFilename}`);
+        }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          if (stagedJobId) void api.deleteMediaExportJob(stagedJobId);
+          return;
+        }
+        const msg = err instanceof Error ? err.message : '课堂视频渲染导出失败';
+        upsertBackgroundTask({
+          id: taskId,
+          kind: 'video-export',
+          title: taskTitle,
+          detail: msg,
+          status: 'error',
+          sessionId,
+          modalTab: 'media',
+        });
+        showNotice('error', msg);
+      } finally {
+        activeMediaAbortControllers.delete(taskId);
+      }
+    },
+
     closeNotesExportModal: () => {
       set((state) => ({
         notesExportModal: { ...state.notesExportModal, open: false },
       }));
     },
 
+    startStudyNoteGeneration: async (sessionId) => {
+      if (!sessionId || get().noteGenerationBySession[sessionId]?.status === 'running') {
+        return;
+      }
+      const sessionTitle =
+        get().activeSession?.id === sessionId
+          ? get().activeSession?.title
+          : get().sessions.find((s) => s.id === sessionId)?.title;
+      const taskTitle = `精编笔记 · ${sessionTitle ?? '课堂'}`;
+
+      set((state) => ({
+        noteGenerationBySession: {
+          ...state.noteGenerationBySession,
+          [sessionId]: {
+            status: 'running',
+            content: '',
+            thinking: '',
+            isThinkingPhase: true,
+          },
+        },
+      }));
+      upsertBackgroundTask({
+        id: `note:${sessionId}`,
+        kind: 'study-note',
+        title: taskTitle,
+        detail: '正在分析全课内容并撰写精编笔记...',
+        status: 'running',
+        sessionId,
+        modalTab: 'notes',
+      });
+
+      try {
+        const note = await api.streamSessionNotes(sessionId, {
+          onThinkingDelta: (delta) => {
+            set((state) => {
+              const cur = state.noteGenerationBySession[sessionId];
+              if (!cur) return {};
+              return {
+                noteGenerationBySession: {
+                  ...state.noteGenerationBySession,
+                  [sessionId]: {
+                    ...cur,
+                    thinking: cur.thinking + delta,
+                  },
+                },
+              };
+            });
+          },
+          onContentDelta: (delta) => {
+            const wasThinking = Boolean(
+              get().noteGenerationBySession[sessionId]?.isThinkingPhase
+            );
+            set((state) => {
+              const cur = state.noteGenerationBySession[sessionId];
+              if (!cur) return {};
+              return {
+                noteGenerationBySession: {
+                  ...state.noteGenerationBySession,
+                  [sessionId]: {
+                    ...cur,
+                    isThinkingPhase: false,
+                    content: cur.content + delta,
+                  },
+                },
+              };
+            });
+            if (wasThinking) {
+              upsertBackgroundTask({
+                id: `note:${sessionId}`,
+                kind: 'study-note',
+                title: taskTitle,
+                detail: '正在流式生成结构化笔记正文...',
+                status: 'running',
+                sessionId,
+                modalTab: 'notes',
+              });
+            }
+          },
+        });
+
+        const modalShowingNote =
+          get().notesExportModal.open && get().notesExportModal.sessionId === sessionId;
+        set((state) => {
+          const nextGen = { ...state.noteGenerationBySession };
+          delete nextGen[sessionId];
+          return {
+            noteGenerationBySession: nextGen,
+            sessionNotesById: {
+              ...state.sessionNotesById,
+              [sessionId]: note,
+            },
+            ...(state.activeSession?.id === sessionId ? { studyNote: note } : {}),
+          };
+        });
+        if (modalShowingNote) {
+          removeBackgroundTask(`note:${sessionId}`);
+        } else {
+          upsertBackgroundTask({
+            id: `note:${sessionId}`,
+            kind: 'study-note',
+            title: taskTitle,
+            detail: '全课精编笔记已生成，点击查看',
+            status: 'completed',
+            percent: 100,
+            sessionId,
+            modalTab: 'notes',
+          });
+          showNotice('info', `「${sessionTitle ?? '课堂'}」全课精编笔记已生成`);
+        }
+      } catch (err) {
+        if (err instanceof AddonDownloadCancelled) {
+          set((state) => {
+            const nextGen = { ...state.noteGenerationBySession };
+            delete nextGen[sessionId];
+            return { noteGenerationBySession: nextGen };
+          });
+          removeBackgroundTask(`note:${sessionId}`);
+          return;
+        }
+        const msg = err instanceof Error ? err.message : '生成全课精编笔记失败';
+        set((state) => {
+          const nextGen = { ...state.noteGenerationBySession };
+          delete nextGen[sessionId];
+          return { noteGenerationBySession: nextGen };
+        });
+        upsertBackgroundTask({
+          id: `note:${sessionId}`,
+          kind: 'study-note',
+          title: taskTitle,
+          detail: msg,
+          status: 'error',
+          sessionId,
+          modalTab: 'notes',
+        });
+        showNotice('error', msg);
+      }
+    },
+
+    startFlashcardsGeneration: async (sessionId) => {
+      if (!sessionId || get().flashcardGenerationBySession[sessionId]?.status === 'running') {
+        return;
+      }
+      const sessionTitle =
+        get().activeSession?.id === sessionId
+          ? get().activeSession?.title
+          : get().sessions.find((s) => s.id === sessionId)?.title;
+      const taskTitle = `自测闪卡 · ${sessionTitle ?? '课堂'}`;
+
+      set((state) => ({
+        flashcardGenerationBySession: {
+          ...state.flashcardGenerationBySession,
+          [sessionId]: { status: 'running' },
+        },
+      }));
+      upsertBackgroundTask({
+        id: `cards:${sessionId}`,
+        kind: 'flashcards',
+        title: taskTitle,
+        detail: '正在提炼全课高频考点生成闪卡...',
+        status: 'running',
+        sessionId,
+        modalTab: 'flashcards',
+      });
+
+      try {
+        const cards = await api.generateFlashcards(sessionId);
+        const modalShowingCards =
+          get().notesExportModal.open && get().notesExportModal.sessionId === sessionId;
+        set((state) => {
+          const nextGen = { ...state.flashcardGenerationBySession };
+          delete nextGen[sessionId];
+          return {
+            flashcardGenerationBySession: nextGen,
+            sessionFlashcardsById: {
+              ...state.sessionFlashcardsById,
+              [sessionId]: cards,
+            },
+            ...(state.activeSession?.id === sessionId ? { flashcards: cards } : {}),
+          };
+        });
+        if (modalShowingCards) {
+          removeBackgroundTask(`cards:${sessionId}`);
+        } else {
+          upsertBackgroundTask({
+            id: `cards:${sessionId}`,
+            kind: 'flashcards',
+            title: taskTitle,
+            detail: `已生成 ${cards.length} 张自测闪卡，点击练习`,
+            status: 'completed',
+            percent: 100,
+            sessionId,
+            modalTab: 'flashcards',
+          });
+          showNotice('info', `「${sessionTitle ?? '课堂'}」巩固自测闪卡已生成`);
+        }
+      } catch (err) {
+        if (err instanceof AddonDownloadCancelled) {
+          set((state) => {
+            const nextGen = { ...state.flashcardGenerationBySession };
+            delete nextGen[sessionId];
+            return { flashcardGenerationBySession: nextGen };
+          });
+          removeBackgroundTask(`cards:${sessionId}`);
+          return;
+        }
+        const msg = err instanceof Error ? err.message : '生成巩固自测闪卡失败';
+        set((state) => {
+          const nextGen = { ...state.flashcardGenerationBySession };
+          delete nextGen[sessionId];
+          return { flashcardGenerationBySession: nextGen };
+        });
+        upsertBackgroundTask({
+          id: `cards:${sessionId}`,
+          kind: 'flashcards',
+          title: taskTitle,
+          detail: msg,
+          status: 'error',
+          sessionId,
+          modalTab: 'flashcards',
+        });
+        showNotice('error', msg);
+      }
+    },
+
     streamGenerateStudyNote: async (sessionId, callbacks) => {
       const note = await api.streamSessionNotes(sessionId, callbacks);
-      if (get().activeSession?.id === sessionId) {
-        set({ studyNote: note });
-      }
+      set((state) => ({
+        sessionNotesById: {
+          ...state.sessionNotesById,
+          [sessionId]: note,
+        },
+        ...(state.activeSession?.id === sessionId ? { studyNote: note } : {}),
+      }));
       return note;
     },
 
     generateSessionFlashcards: async (sessionId) => {
       const cards = await api.generateFlashcards(sessionId);
-      if (get().activeSession?.id === sessionId) {
-        set({ flashcards: cards });
-      }
+      set((state) => ({
+        sessionFlashcardsById: {
+          ...state.sessionFlashcardsById,
+          [sessionId]: cards,
+        },
+        ...(state.activeSession?.id === sessionId ? { flashcards: cards } : {}),
+      }));
       return cards;
     },
 
     exportSessionDocument: async (sessionId, req) => {
+      if (get().exportingBySession[sessionId]) return;
       const title =
         get().sessions.find((s) => s.id === sessionId)?.title ??
         get().activeSession?.title ??
         '课堂笔记';
+      set((state) => ({
+        exportingBySession: { ...state.exportingBySession, [sessionId]: true },
+      }));
+      upsertBackgroundTask({
+        id: `export:${sessionId}`,
+        kind: 'export',
+        title: `导出文档 · ${title}`,
+        detail: `正在生成 ${req.format.toUpperCase()} 导出文件...`,
+        status: 'running',
+        sessionId,
+        modalTab: 'export',
+      });
       try {
         const { blob, filename } = await api.exportSessionDocument(sessionId, req, title);
         const androidBridge = getAndroidBridge();
@@ -1788,6 +2897,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
             b64
           );
           if (shared) {
+            removeBackgroundTask(`export:${sessionId}`);
             showNotice('info', `已打开系统分享面板：${filename}`);
             return;
           }
@@ -1798,9 +2908,11 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           const savedPath = await bridge.save_exported_file(filename, b64);
           if (savedPath === '') {
             // 用户在原生保存面板点击取消
+            removeBackgroundTask(`export:${sessionId}`);
             return;
           }
           if (savedPath) {
+            removeBackgroundTask(`export:${sessionId}`);
             showNotice('info', `已成功导出 ${filename}`);
             return;
           }
@@ -1813,10 +2925,42 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         link.click();
         link.remove();
         window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+        const modalOpenHere =
+          get().notesExportModal.open && get().notesExportModal.sessionId === sessionId;
+        if (modalOpenHere) {
+          removeBackgroundTask(`export:${sessionId}`);
+        } else {
+          upsertBackgroundTask({
+            id: `export:${sessionId}`,
+            kind: 'export',
+            title: `导出文档 · ${title}`,
+            detail: `已成功导出 ${filename}`,
+            status: 'completed',
+            percent: 100,
+            sessionId,
+            modalTab: 'export',
+          });
+        }
         showNotice('info', `已成功导出 ${filename}`);
       } catch (err) {
-        showNotice('error', err instanceof Error ? err.message : '导出文档失败');
+        const msg = err instanceof Error ? err.message : '导出文档失败';
+        upsertBackgroundTask({
+          id: `export:${sessionId}`,
+          kind: 'export',
+          title: `导出文档 · ${title}`,
+          detail: msg,
+          status: 'error',
+          sessionId,
+          modalTab: 'export',
+        });
+        showNotice('error', msg);
         throw err;
+      } finally {
+        set((state) => {
+          const nextMap = { ...state.exportingBySession };
+          delete nextMap[sessionId];
+          return { exportingBySession: nextMap };
+        });
       }
     },
 
@@ -1901,6 +3045,149 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     },
 
     setImportAudioModalOpen: (open) => set({ importAudioModalOpen: open }),
+
+    startBackgroundAudioImport: async (file, rawTitle) => {
+      if (get().audioImportState.running) return;
+      const finalTitle = rawTitle.trim() || file.name.replace(/\.[^.]+$/, '') || '导入课堂';
+      set({
+        audioImportState: {
+          running: true,
+          fileName: file.name,
+          title: finalTitle,
+          progress: {
+            stage: 'decoding',
+            downloadedBytes: 0,
+            totalBytes: file.size,
+            percent: 5,
+          },
+        },
+      });
+      upsertBackgroundTask({
+        id: 'audio-import',
+        kind: 'audio-import',
+        title: `导入音视频 · ${finalTitle}`,
+        detail: describeImportStage('decoding'),
+        status: 'running',
+        percent: 5,
+      });
+
+      try {
+        if (!(await get().ensureBuiltinAsrReady())) {
+          set({
+            audioImportState: {
+              running: false,
+              fileName: '',
+              title: '',
+              progress: null,
+            },
+          });
+          removeBackgroundTask('audio-import');
+          return;
+        }
+
+        const prepared = await transcodeTo16kWavInBrowser(file);
+        const payload = await api.streamImportAudio(
+          prepared.blob,
+          {
+            fileName: prepared.name,
+            title: finalTitle,
+            folderId: get().currentFolderId,
+          },
+          (p) => {
+            set((state) => ({
+              audioImportState: {
+                ...state.audioImportState,
+                progress: p,
+              },
+            }));
+            upsertBackgroundTask({
+              id: 'audio-import',
+              kind: 'audio-import',
+              title: `导入音视频 · ${finalTitle}`,
+              detail: describeImportStage(p.stage),
+              status: 'running',
+              percent: p.percent,
+            });
+          }
+        );
+
+        const wasModalOpen = get().importAudioModalOpen;
+        set({
+          audioImportState: {
+            running: false,
+            fileName: '',
+            title: '',
+            progress: null,
+          },
+        });
+
+        if (wasModalOpen) {
+          classroomSocket.connect(payload.session.id, handleServerEvent);
+          set((state) => ({
+            importAudioModalOpen: false,
+            sessions: [
+              payload.session,
+              ...state.sessions.filter((s) => s.id !== payload.session.id),
+            ],
+            activeSession: payload.session,
+            speakers: payload.speakers,
+            segments: payload.segments,
+            messages: payload.messages,
+            studyNote: payload.studyNote ?? null,
+            flashcards: payload.flashcards ?? [],
+            attachments: payload.attachments ?? [],
+            stickyNotes: payload.stickyNotes ?? [],
+            stickyNoteJumpRequest: null,
+            hasAudio: Boolean(payload.hasAudio),
+            audioDurationMs: payload.audioDurationMs ?? 0,
+            livePartialUtterance: null,
+            transcriptFocusRequest: null,
+            chatDraftPrefill: null,
+            activeView: 'classroom',
+          }));
+          removeBackgroundTask('audio-import');
+          showNotice('info', `已导入音频并完成「${payload.session.title}」转写分段`);
+        } else {
+          set((state) => ({
+            sessions: [
+              payload.session,
+              ...state.sessions.filter((s) => s.id !== payload.session.id),
+            ],
+          }));
+          upsertBackgroundTask({
+            id: 'audio-import',
+            kind: 'audio-import',
+            title: `导入音视频 · ${payload.session.title}`,
+            detail: '转写分段已完成，点击进入课堂',
+            status: 'completed',
+            percent: 100,
+            sessionId: payload.session.id,
+          });
+          showNotice(
+            'info',
+            `「${payload.session.title}」已在后台导入完成，点击右下角任务可进入课堂`
+          );
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '导入音视频文件失败';
+        set({
+          audioImportState: {
+            running: false,
+            fileName: '',
+            title: '',
+            progress: null,
+          },
+        });
+        upsertBackgroundTask({
+          id: 'audio-import',
+          kind: 'audio-import',
+          title: `导入音视频 · ${finalTitle}`,
+          detail: msg,
+          status: 'error',
+        });
+        showNotice('error', msg);
+      }
+    },
 
     importAudioSession: async (file, options, onProgress) => {
       const payload = await api.streamImportAudio(
@@ -2521,17 +3808,37 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       }));
 
       try {
+        upsertBackgroundTask({
+          id: 'app-update',
+          kind: 'app-update',
+          title: `下载软件更新 ${cur.info?.latestVersion ? `v${cur.info.latestVersion}` : ''}`.trim(),
+          detail: '正在连接更新服务器...',
+          status: 'running',
+          percent: 0,
+        });
         await api.streamDownloadAppUpdate((progress) => {
           set((state) => ({
             appUpdate: {
               ...state.appUpdate,
               status: progress.stage === 'verifying' ? 'verifying' : 'downloading',
-              popupVisible: true,
+              popupVisible: state.appUpdate.popupVisible,
               progress,
             },
           }));
+          upsertBackgroundTask({
+            id: 'app-update',
+            kind: 'app-update',
+            title: `下载软件更新 ${cur.info?.latestVersion ? `v${cur.info.latestVersion}` : ''}`.trim(),
+            detail:
+              progress.stage === 'verifying'
+                ? '正在校验安装包完整性...'
+                : '正在下载更新安装包...',
+            status: 'running',
+            percent: progress.percent,
+          });
         });
 
+        removeBackgroundTask('app-update');
         set((state) => ({
           appUpdate: {
             ...state.appUpdate,
@@ -2555,6 +3862,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : '下载更新包失败，请重试';
+        removeBackgroundTask('app-update');
         set((state) => ({
           appUpdate: {
             ...state.appUpdate,

@@ -7,7 +7,7 @@ from typing import Annotated, Literal
 from urllib.parse import quote
 
 from fastapi import APIRouter, Body, Depends, Query, Request, Response, WebSocket
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import StrictBool
 
 from .errors import AppError
@@ -16,9 +16,9 @@ from .providers.llm import llm_adapter
 from .repository import Repository
 from .services.builtin_asr import DEFAULT_MODEL_ID, resolve_local_model_id
 from .schemas import (
-    ASRModelsRequest, Aec3AddonStatus, AppSettings, BookmarkNowRequest, CaptureScreenRequest, ChatMessage, ChatRequest,
+    ASRModelsRequest, Aec3AddonStatus, AppSettings, AudioExportRequest, BookmarkNowRequest, CaptureScreenRequest, ChatMessage, ChatRequest,
     Data, FlashcardItem, FolderCreate, FolderItem, FolderRename, LLMModelsRequest,
-    LocalAsrCatalogStatus, LocalAsrDownloadRequest, LocalAsrDriveInfo,
+    LocalAsrCatalogStatus, LocalAsrDownloadRequest, LocalAsrDriveInfo, MediaExportUploadInit,
     NativeAudioDevices, QaSandboxRuntimeStatus, SearchHitItem, SegmentExplanation, SessionAttachmentItem,
     SessionCard, SessionCreate, SessionExportRequest, SessionPatch, SpeakerRename, StickyNoteBatchOpenPatch,
     StickyNoteCreate, StickyNoteItem, StickyNotePatch, UpdateApplyResult, UpdateCheckResult,
@@ -185,6 +185,55 @@ async def get_session_audio(sessionId: str, request: Request, repo: Repo) -> Res
     range_hdr = request.headers.get("range")
     body, status, headers = request.app.state.audio.read_wav_slice(sessionId, range_hdr)
     return Response(content=body, status_code=status, media_type="audio/wav", headers=headers)
+
+
+@router.post("/sessions/{sessionId}/export-audio/stream")
+async def export_session_audio_stream(
+    sessionId: str, body: AudioExportRequest, request: Request, repo: Repo
+) -> StreamingResponse:
+    ws = await repo.workspace(sessionId)
+    events = request.app.state.media_export.prepare_audio_export_stream(
+        sessionId,
+        request.app.state.audio,
+        denoise=bool(body.denoise),
+        client=request.app.state.http,
+        suggested_title=ws.session.title,
+    )
+    return StreamingResponse(sse_encode(events), media_type="text/event-stream", headers=SSE_HEADERS)
+
+
+@router.post("/media-exports/init")
+async def init_media_export_upload(body: MediaExportUploadInit, request: Request) -> Data[dict]:
+    return Data(
+        data=request.app.state.media_export.init_upload_job(body.filename, body.mime_type)
+    )
+
+
+@router.post("/media-exports/{jobId}/chunk")
+async def upload_media_export_chunk(jobId: str, request: Request) -> Data[dict]:
+    chunk = await request.body()
+    size = request.app.state.media_export.append_upload_chunk(jobId, chunk)
+    return Data(data={"jobId": jobId, "sizeBytes": size})
+
+
+@router.get("/media-exports/{jobId}/download")
+async def download_media_export(jobId: str, request: Request) -> FileResponse:
+    file_path, filename, mime_type = request.app.state.media_export.get_job_file(jobId)
+    ext = file_path.suffix or ".bin"
+    return FileResponse(
+        path=file_path,
+        media_type=mime_type,
+        headers={
+            "Content-Disposition": f"attachment; filename=\"export{ext}\"; filename*=UTF-8''{quote(filename)}",
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@router.delete("/media-exports/{jobId}", status_code=204)
+async def delete_media_export(jobId: str, request: Request) -> Response:
+    request.app.state.media_export.delete_job(jobId)
+    return Response(status_code=204)
 
 
 @router.post("/sessions/{sessionId}/retranscribe-gap")

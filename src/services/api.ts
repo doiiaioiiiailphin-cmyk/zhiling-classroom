@@ -4,6 +4,7 @@ import type {
   ApiProtocol,
   AppSettings,
   AsrProtocol,
+  AudioExportStreamResult,
   AudioImportProgress,
   ChatArtifactItem,
   ChatMessage,
@@ -127,11 +128,12 @@ type SseServerFrame<T> =
   | { type: 'artifact'; artifact: ChatArtifactItem }
   | {
       type: 'progress';
-      stage: OpenCodeDownloadProgress['stage'] | AudioImportProgress['stage'] | 'installing';
+      stage: string;
       downloadedBytes: number;
       totalBytes: number;
       percent: number;
       speedBytesPerSec?: number;
+      message?: string;
     }
   | { type: 'done'; data: T }
   | { type: 'opencode-required' }
@@ -468,6 +470,105 @@ export const api = {
 
   getSessionAudioUrl(sessionId: string): string {
     return `${API_BASE_URL}/sessions/${encodeURIComponent(sessionId)}/audio`;
+  },
+
+  async streamExportSessionAudio(
+    sessionId: string,
+    denoise: boolean,
+    onProgress?: (info: { stage: string; percent: number; message: string }) => void,
+    signal?: AbortSignal
+  ): Promise<AudioExportStreamResult> {
+    if (IS_MOCK_MODE) {
+      onProgress?.({ stage: 'preparing', percent: 35, message: denoise ? 'Mock 模式生成降噪示例音频...' : 'Mock 模式准备示例录音...' });
+      await new Promise((r) => window.setTimeout(r, 250));
+      onProgress?.({ stage: 'ready', percent: 100, message: '完成' });
+      return {
+        jobId: 'mock-audio-job',
+        filename: denoise ? '演示课堂-降噪版.wav' : '演示课堂-完整原声.wav',
+        sizeBytes: 128044,
+        durationMs: 4000,
+        denoised: denoise,
+        engine: denoise ? 'spectral-fallback' : 'raw',
+        downloadUrl: '',
+      };
+    }
+    return requestSse<AudioExportStreamResult>(
+      `/sessions/${encodeURIComponent(sessionId)}/export-audio/stream`,
+      { denoise },
+      (frame) => {
+        if (frame.type === 'progress') {
+          onProgress?.({
+            stage: frame.stage,
+            percent: frame.percent,
+            message: frame.message || (denoise ? '正在执行人声降噪...' : '正在导出完整录音...'),
+          });
+        }
+      },
+      signal
+    );
+  },
+
+  async fetchExportedAudioBuffer(result: AudioExportStreamResult, signal?: AbortSignal): Promise<ArrayBuffer> {
+    if (IS_MOCK_MODE || !result.downloadUrl) {
+      // Mock 模式：合成 4 秒 16kHz WAV 音频供预览/测试编码使用
+      const sr = 16000;
+      const frames = sr * 4;
+      const buf = new ArrayBuffer(44 + frames * 2);
+      const view = new DataView(buf);
+      const writeAscii = (off: number, str: string) => {
+        for (let i = 0; i < str.length; i += 1) view.setUint8(off + i, str.charCodeAt(i));
+      };
+      writeAscii(0, 'RIFF');
+      view.setUint32(4, 36 + frames * 2, true);
+      writeAscii(8, 'WAVE');
+      writeAscii(12, 'fmt ');
+      view.setUint32(16, 16, true);
+      view.setUint16(20, 1, true);
+      view.setUint16(22, 1, true);
+      view.setUint32(24, sr, true);
+      view.setUint32(28, sr * 2, true);
+      view.setUint16(32, 2, true);
+      view.setUint16(34, 16, true);
+      writeAscii(36, 'data');
+      view.setUint32(40, frames * 2, true);
+      for (let i = 0; i < frames; i += 1) {
+        const s = Math.sin((2 * Math.PI * 320 * i) / sr) * 0.2;
+        view.setInt16(44 + i * 2, Math.round(s * 32767), true);
+      }
+      return buf;
+    }
+    const resp = await fetch(`${API_BASE_URL}${result.downloadUrl.replace(/^\/api\/v1/, '')}`, {
+      cache: 'no-store',
+      signal,
+    });
+    if (!resp.ok) throw await responseError(resp);
+    return resp.arrayBuffer();
+  },
+
+  initMediaExportUpload(filename: string, mimeType: string): Promise<{ jobId: string; filename: string; mimeType: string }> {
+    return requestJson<{ jobId: string; filename: string; mimeType: string }>('/media-exports/init', {
+      method: 'POST',
+      body: JSON.stringify({ filename, mimeType }),
+    });
+  },
+
+  async uploadMediaExportChunk(jobId: string, chunk: Blob, signal?: AbortSignal): Promise<number> {
+    const resp = await fetch(`${API_BASE_URL}/media-exports/${encodeURIComponent(jobId)}/chunk`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: chunk,
+      signal,
+    });
+    if (!resp.ok) throw await responseError(resp);
+    const json = (await resp.json()) as { data?: { sizeBytes?: number } };
+    return Number(json?.data?.sizeBytes ?? 0);
+  },
+
+  async deleteMediaExportJob(jobId: string): Promise<void> {
+    if (!jobId || IS_MOCK_MODE || jobId === 'mock-audio-job') return;
+    await fetch(`${API_BASE_URL}/media-exports/${encodeURIComponent(jobId)}`, {
+      method: 'DELETE',
+    }).catch(() => undefined);
   },
 
   retranscribeGap(

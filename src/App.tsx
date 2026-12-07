@@ -14,6 +14,7 @@ import {
 import { MobilePreviewFloatingOverlay } from './components/overlay/MobilePreviewFloatingOverlay';
 import { SettingsModal } from './components/settings/SettingsModal';
 import { AddonDownloadModal } from './components/ui/AddonDownloadModal';
+import { BackgroundTaskDock } from './components/ui/BackgroundTaskDock';
 import { NoticeToast } from './components/ui/NoticeToast';
 import { UpdateCornerPopup } from './components/ui/UpdateCornerPopup';
 import { WindowResizeHandles } from './components/ui/WindowResizeHandles';
@@ -146,13 +147,12 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (IS_MINI_OVERLAY_MODE) return;
 
-    const syncFromBridge = async () => {
-      if (isDesktopShell()) {
-        document.documentElement.classList.add('desktop-shell-mode');
-        if (isMacPlatform()) {
-          document.documentElement.classList.add('desktop-shell-macos');
-        }
-        setInDesktopShell(true);
+    let resizeTimer: number | null = null;
+
+    const syncMaximizedState = async () => {
+      if (Boolean(document.fullscreenElement)) {
+        setWindowMaximized(true);
+        return;
       }
       const bridge = getDesktopBridge();
       if (bridge?.is_window_maximized) {
@@ -165,17 +165,52 @@ export const App: React.FC = () => {
       }
     };
 
+    const syncFromBridge = async () => {
+      if (isDesktopShell()) {
+        document.documentElement.classList.add('desktop-shell-mode');
+        if (isMacPlatform()) {
+          document.documentElement.classList.add('desktop-shell-macos');
+        }
+        setInDesktopShell(true);
+      }
+      await syncMaximizedState();
+    };
+
     const onMaximizedEvent = (evt: Event) => {
       const detail = (evt as CustomEvent<boolean>).detail;
       setWindowMaximized(Boolean(detail));
     };
 
+    const onResize = () => {
+      if (resizeTimer !== null) {
+        window.clearTimeout(resizeTimer);
+      }
+      resizeTimer = window.setTimeout(() => {
+        resizeTimer = null;
+        void syncMaximizedState();
+      }, 80);
+    };
+
+    const onFocusOrFullscreen = () => {
+      void syncMaximizedState();
+    };
+
     void syncFromBridge();
     window.addEventListener('pywebviewready', syncFromBridge);
     window.addEventListener('zhiling:window-maximized', onMaximizedEvent);
+    window.addEventListener('resize', onResize);
+    window.addEventListener('focus', onFocusOrFullscreen);
+    document.addEventListener('fullscreenchange', onFocusOrFullscreen);
     return () => {
+      if (resizeTimer !== null) {
+        window.clearTimeout(resizeTimer);
+        resizeTimer = null;
+      }
       window.removeEventListener('pywebviewready', syncFromBridge);
       window.removeEventListener('zhiling:window-maximized', onMaximizedEvent);
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('focus', onFocusOrFullscreen);
+      document.removeEventListener('fullscreenchange', onFocusOrFullscreen);
     };
   }, [setWindowMaximized]);
 
@@ -537,6 +572,7 @@ export const App: React.FC = () => {
         onClose={() => setPreviewFloatingOverlayOpen(false)}
       />
       <UpdateCornerPopup />
+      <BackgroundTaskDock />
       <NoticeToast />
     </div>
   );

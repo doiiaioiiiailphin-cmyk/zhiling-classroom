@@ -1,7 +1,7 @@
 {
   "name": "zhiling-class-ai",
   "private": true,
-  "version": "0.1.22",
+  "version": "0.1.23",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -10,6 +10,7 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@breezystack/lamejs": "^1.2.7",
     "@floating-ui/react": "^0.27.16",
     "@radix-ui/react-checkbox": "^1.4.1",
     "@radix-ui/react-select": "^2.4.1",
@@ -20,6 +21,7 @@
     "katex": "^0.16.47",
     "lucide-react": "^0.544.0",
     "mermaid": "^12.4.1",
+    "mp4-muxer": "^5.2.2",
     "prism-react-renderer": "^2.4.1",
     "react": "^19.1.1",
     "react-dom": "^19.1.1",

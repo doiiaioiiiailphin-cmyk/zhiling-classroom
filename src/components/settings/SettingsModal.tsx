@@ -95,6 +95,7 @@ export const SettingsModal: React.FC = () => {
     settings,
     aec3Addon,
     addonDownload,
+    localAsrCatalogVersion,
     qaSandboxStatus,
     qaSandboxDownloading,
     qaSandboxDownloadProgress,
@@ -185,7 +186,7 @@ export const SettingsModal: React.FC = () => {
     return () => {
       active = false;
     };
-  }, [settingsOpen, settings?.selectedAsrProviderId, addonDownload.stage, refreshQaSandboxStatus]);
+  }, [settingsOpen, settings?.selectedAsrProviderId, addonDownload.stage, localAsrCatalogVersion, refreshQaSandboxStatus]);
 
   const handleMobileBack = useCallback((): boolean => {
     if (!settingsOpen || !useMobilePageLayout) return false;

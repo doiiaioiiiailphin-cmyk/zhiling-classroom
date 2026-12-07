@@ -578,7 +578,7 @@ export type ClassroomClientCommand =
   | { type: 'recording.pause' }
   | { type: 'recording.resume' }
   | { type: 'recording.stop' }
-  | {
+    | {
       type: 'channel.activity';
       payload: {
         micRms: number;
@@ -586,3 +586,104 @@ export type ClassroomClientCommand =
         dualActive: boolean;
       };
     };
+
+export type BackgroundTaskKind =
+  | 'asr-model-download'
+  | 'aec3-download'
+  | 'qa-sandbox-install'
+  | 'study-note'
+  | 'flashcards'
+  | 'audio-import'
+  | 'export'
+  | 'audio-export'
+  | 'video-export'
+  | 'app-update';
+
+export type BackgroundTaskStatus = 'running' | 'completed' | 'error';
+
+export interface BackgroundTaskItem {
+  id: string;
+  kind: BackgroundTaskKind;
+  title: string;
+  detail: string;
+  status: BackgroundTaskStatus;
+  percent?: number;
+  sessionId?: string;
+  modalTab?: 'notes' | 'flashcards' | 'export' | 'media';
+  modelId?: string;
+  mediaJobId?: string;
+  mediaFilename?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type AudioExportFormat = 'mp3' | 'wav' | 'm4a';
+
+export interface AudioExportOptions {
+  format: AudioExportFormat;
+  denoise: boolean;
+}
+
+export type VideoAspectRatio = '16:9' | '9:16' | '4:3' | '1:1' | '21:9';
+export type VideoResolutionPreset = '1080p' | '720p';
+export type VideoBackgroundPreset =
+  | 'black'
+  | 'chroma-green'
+  | 'bright-green'
+  | 'chroma-blue'
+  | 'white'
+  | 'canvas'
+  | 'custom';
+export type VideoSubtitleStyle = 'outline' | 'pill' | 'chroma-sharp';
+export type VideoStickyPosition = 'top-right' | 'top-left' | 'bottom-right';
+export type VideoScreenshotFit = 'contain' | 'cover';
+
+export interface VideoExportOptions {
+  aspectRatio: VideoAspectRatio;
+  resolution: VideoResolutionPreset;
+  fps: 30 | 60;
+  denoiseAudio: boolean;
+  showScreenshots: boolean;
+  screenshotFit: VideoScreenshotFit;
+  crossfadeMs: number;
+  backgroundPreset: VideoBackgroundPreset;
+  customBackgroundColor: string;
+  showStickyNotes: boolean;
+  stickyPosition: VideoStickyPosition;
+  stickyDurationSec: number;
+  includeUnanchoredStickyNotes: boolean;
+  showSubtitles: boolean;
+  subtitleStyle: VideoSubtitleStyle;
+  showSpeakerInSubtitles: boolean;
+  subtitleFontScale: 'sm' | 'md' | 'lg';
+}
+
+export interface AudioExportStreamResult {
+  jobId: string;
+  filename: string;
+  sizeBytes: number;
+  durationMs: number;
+  denoised: boolean;
+  engine: 'raw' | 'gtcrn' | 'spectral-fallback';
+  downloadUrl: string;
+}
+
+export interface StudyNoteGenerationState {
+  status: 'running' | 'error';
+  content: string;
+  thinking: string;
+  isThinkingPhase: boolean;
+  error?: string;
+}
+
+export interface FlashcardGenerationState {
+  status: 'running' | 'error';
+  error?: string;
+}
+
+export interface AudioImportTaskState {
+  running: boolean;
+  fileName: string;
+  title: string;
+  progress: AudioImportProgress | null;
+}

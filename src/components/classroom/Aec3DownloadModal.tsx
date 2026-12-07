@@ -43,7 +43,7 @@ export const Aec3DownloadModal: React.FC = () => {
     <Modal
       open={aec3Modal.open}
       onClose={closeAec3Modal}
-      closable={!aec3Downloading}
+      closable={true}
       title="启用 WebRTC AEC3 双讲回声消除"
       widthClass="max-w-lg"
     >
@@ -109,21 +109,27 @@ export const Aec3DownloadModal: React.FC = () => {
         )}
 
         <div className="flex flex-col-reverse sm:flex-row sm:items-center sm:justify-end gap-2.5 sm:gap-3 pt-1">
-          {isDualTalkStart ? (
+          {aec3Downloading ? (
             <button
               type="button"
-              disabled={aec3Downloading}
+              onClick={closeAec3Modal}
+              className="min-h-10 py-2 px-4 w-full sm:w-auto rounded-lg border border-[#DEE0E3] bg-white text-[14px] font-medium text-[#1F2329] hover:bg-[#F2F3F5] inline-flex items-center justify-center whitespace-nowrap transition-colors cursor-pointer"
+            >
+              后台下载
+            </button>
+          ) : isDualTalkStart ? (
+            <button
+              type="button"
               onClick={() => void skipAec3ModalAndProceed()}
-              className="min-h-10 py-2 px-4 w-full sm:w-auto rounded-lg border border-[#DEE0E3] bg-white text-[14px] font-medium text-[#1F2329] hover:bg-[#F2F3F5] disabled:opacity-50 disabled:cursor-not-allowed inline-flex items-center justify-center whitespace-nowrap transition-colors cursor-pointer"
+              className="min-h-10 py-2 px-4 w-full sm:w-auto rounded-lg border border-[#DEE0E3] bg-white text-[14px] font-medium text-[#1F2329] hover:bg-[#F2F3F5] inline-flex items-center justify-center whitespace-nowrap transition-colors cursor-pointer"
             >
               暂不下载，直接开启
             </button>
           ) : (
             <button
               type="button"
-              disabled={aec3Downloading}
               onClick={closeAec3Modal}
-              className="min-h-10 py-2 px-4 w-full sm:w-auto rounded-lg border border-[#DEE0E3] bg-white text-[14px] font-medium text-[#1F2329] hover:bg-[#F2F3F5] disabled:opacity-50 disabled:cursor-not-allowed inline-flex items-center justify-center whitespace-nowrap transition-colors cursor-pointer"
+              className="min-h-10 py-2 px-4 w-full sm:w-auto rounded-lg border border-[#DEE0E3] bg-white text-[14px] font-medium text-[#1F2329] hover:bg-[#F2F3F5] inline-flex items-center justify-center whitespace-nowrap transition-colors cursor-pointer"
             >
               取消
             </button>

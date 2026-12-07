@@ -4,6 +4,7 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
+  Clapperboard,
   Copy,
   Download,
   FileDown,
@@ -16,22 +17,24 @@ import {
 } from 'lucide-react';
 import { useOverscrollSpring } from '../../hooks/useOverscrollSpring';
 import { useSmoothStream } from '../../hooks/useSmoothStream';
-import { AddonDownloadCancelled, api } from '../../services/api';
+import { api } from '../../services/api';
 import { useAppStore } from '../../store/useAppStore';
 import type {
   DocumentExportFormat,
   FlashcardItem,
   SessionExportRequest,
   SessionStudyNote,
+  SessionWorkspacePayload,
 } from '../../types/domain';
 import { useViewportLayout } from '../../utils/desktopBridge';
 import { triggerHaptic } from '../../utils/springPhysics';
+import { MediaExportPanel } from './MediaExportPanel';
 import { MarkdownRenderer } from '../ui/MarkdownRenderer';
 import { MobileSpringPage } from '../ui/MobileSpringPage';
 import { Modal } from '../ui/Modal';
 import { ThinkingDisclosure } from '../ui/ThinkingDisclosure';
 
-type ModalTab = 'notes' | 'flashcards' | 'export';
+type ModalTab = 'notes' | 'flashcards' | 'export' | 'media';
 
 const DOCUMENT_FORMAT_OPTIONS: Array<{
   value: DocumentExportFormat;
@@ -85,31 +88,35 @@ export const SessionNotesExportModal: React.FC = () => {
   const modalState = useAppStore((s) => s.notesExportModal);
   const activeSession = useAppStore((s) => s.activeSession);
   const sessions = useAppStore((s) => s.sessions);
+  const storeSpeakers = useAppStore((s) => s.speakers);
+  const storeSegments = useAppStore((s) => s.segments);
+  const storeMessages = useAppStore((s) => s.messages);
+  const storeAttachments = useAppStore((s) => s.attachments);
+  const storeStickyNotes = useAppStore((s) => s.stickyNotes);
+  const storeHasAudio = useAppStore((s) => s.hasAudio);
+  const storeAudioDurationMs = useAppStore((s) => s.audioDurationMs);
   const storeStudyNote = useAppStore((s) => s.studyNote);
   const storeFlashcards = useAppStore((s) => s.flashcards);
+  const noteGenerationBySession = useAppStore((s) => s.noteGenerationBySession);
+  const flashcardGenerationBySession = useAppStore((s) => s.flashcardGenerationBySession);
+  const sessionNotesById = useAppStore((s) => s.sessionNotesById);
+  const sessionFlashcardsById = useAppStore((s) => s.sessionFlashcardsById);
+  const exportingBySession = useAppStore((s) => s.exportingBySession);
   const defaultExportFormat = useAppStore(
     (s) => s.settings?.defaultExportFormat ?? 'markdown'
   );
   const closeNotesExportModal = useAppStore((s) => s.closeNotesExportModal);
-  const streamGenerateStudyNote = useAppStore((s) => s.streamGenerateStudyNote);
-  const generateSessionFlashcards = useAppStore((s) => s.generateSessionFlashcards);
+  const startStudyNoteGeneration = useAppStore((s) => s.startStudyNoteGeneration);
+  const startFlashcardsGeneration = useAppStore((s) => s.startFlashcardsGeneration);
   const exportSessionDocument = useAppStore((s) => s.exportSessionDocument);
   const showNotice = useAppStore((s) => s.showNotice);
 
   const [tab, setTab] = useState<ModalTab>('notes');
   const [localNote, setLocalNote] = useState<SessionStudyNote | null>(null);
   const [localCards, setLocalCards] = useState<FlashcardItem[]>([]);
+  const [localWorkspace, setLocalWorkspace] = useState<SessionWorkspacePayload | null>(null);
   const [loadingWorkspace, setLoadingWorkspace] = useState(false);
-
-  // 流式生成精编笔记状态
-  const [isGeneratingNote, setIsGeneratingNote] = useState(false);
-  const [streamContent, setStreamContent] = useState('');
-  const [streamThinking, setStreamThinking] = useState('');
-  const [isThinkingPhase, setIsThinkingPhase] = useState(false);
   const [copiedNote, setCopiedNote] = useState(false);
-
-  // 闪卡状态
-  const [isGeneratingCards, setIsGeneratingCards] = useState(false);
   const [cardIndex, setCardIndex] = useState(0);
   const [flipped, setFlipped] = useState(false);
   const [masteredIds, setMasteredIds] = useState<Record<string, boolean>>({});
@@ -121,11 +128,18 @@ export const SessionNotesExportModal: React.FC = () => {
   const [includeChat, setIncludeChat] = useState(true);
   const [includeTranscript, setIncludeTranscript] = useState(true);
   const [includeStickyNotes, setIncludeStickyNotes] = useState(true);
-  const [isExporting, setIsExporting] = useState(false);
 
   const targetSessionId = modalState.sessionId;
   const isCurrentActiveSession =
     Boolean(targetSessionId) && activeSession?.id === targetSessionId;
+  const noteGenState = targetSessionId ? noteGenerationBySession[targetSessionId] : undefined;
+  const cardGenState = targetSessionId ? flashcardGenerationBySession[targetSessionId] : undefined;
+  const isGeneratingNote = noteGenState?.status === 'running';
+  const streamContent = noteGenState?.content ?? '';
+  const streamThinking = noteGenState?.thinking ?? '';
+  const isThinkingPhase = Boolean(noteGenState?.isThinkingPhase);
+  const isGeneratingCards = cardGenState?.status === 'running';
+  const isExporting = Boolean(targetSessionId && exportingBySession[targetSessionId]);
   const sessionTitle =
     (isCurrentActiveSession
       ? activeSession?.title
@@ -141,6 +155,7 @@ export const SessionNotesExportModal: React.FC = () => {
     if (isCurrentActiveSession) {
       setLocalNote(storeStudyNote);
       setLocalCards(storeFlashcards);
+      setLocalWorkspace(null);
       return;
     }
 
@@ -150,6 +165,7 @@ export const SessionNotesExportModal: React.FC = () => {
       .getSessionWorkspace(targetSessionId)
       .then((ws) => {
         if (cancelled) return;
+        setLocalWorkspace(ws);
         setLocalNote(ws.studyNote ?? null);
         setLocalCards(ws.flashcards ?? []);
       })
@@ -179,8 +195,12 @@ export const SessionNotesExportModal: React.FC = () => {
     showNotice,
   ]);
 
-  const effectiveNote = isCurrentActiveSession ? storeStudyNote : localNote;
-  const effectiveCards = isCurrentActiveSession ? storeFlashcards : localCards;
+  const effectiveNote = isCurrentActiveSession
+    ? storeStudyNote
+    : (targetSessionId ? sessionNotesById[targetSessionId] : undefined) ?? localNote;
+  const effectiveCards = isCurrentActiveSession
+    ? storeFlashcards
+    : (targetSessionId ? sessionFlashcardsById[targetSessionId] : undefined) ?? localCards;
 
   const { text: animatedNoteContent, isAnimating } = useSmoothStream(
     isGeneratingNote ? streamContent : effectiveNote?.contentMarkdown ?? '',
@@ -189,31 +209,7 @@ export const SessionNotesExportModal: React.FC = () => {
 
   const handleGenerateNote = async () => {
     if (!targetSessionId || isGeneratingNote) return;
-    setIsGeneratingNote(true);
-    setStreamContent('');
-    setStreamThinking('');
-    setIsThinkingPhase(true);
-    try {
-      const saved = await streamGenerateStudyNote(targetSessionId, {
-        onThinkingDelta: (delta) => {
-          setStreamThinking((prev) => prev + delta);
-        },
-        onContentDelta: (delta) => {
-          setIsThinkingPhase(false);
-          setStreamContent((prev) => prev + delta);
-        },
-      });
-      setLocalNote(saved);
-    } catch (err) {
-      if (err instanceof AddonDownloadCancelled) return;
-      showNotice(
-        'error',
-        err instanceof Error ? err.message : '生成全课精编笔记失败'
-      );
-    } finally {
-      setIsGeneratingNote(false);
-      setIsThinkingPhase(false);
-    }
+    await startStudyNoteGeneration(targetSessionId);
   };
 
   const handleCopyNote = async () => {
@@ -230,38 +226,21 @@ export const SessionNotesExportModal: React.FC = () => {
 
   const handleGenerateCards = async () => {
     if (!targetSessionId || isGeneratingCards) return;
-    setIsGeneratingCards(true);
-    try {
-      const cards = await generateSessionFlashcards(targetSessionId);
-      setLocalCards(cards);
-      setCardIndex(0);
-      setFlipped(false);
-    } catch (err) {
-      if (err instanceof AddonDownloadCancelled) return;
-      showNotice(
-        'error',
-        err instanceof Error ? err.message : '生成巩固自测闪卡失败'
-      );
-    } finally {
-      setIsGeneratingCards(false);
-    }
+    await startFlashcardsGeneration(targetSessionId);
+    setCardIndex(0);
+    setFlipped(false);
   };
 
   const handleExport = async (overrideFormat?: SessionExportRequest['format']) => {
     if (!targetSessionId || isExporting) return;
-    setIsExporting(true);
-    try {
-      await exportSessionDocument(targetSessionId, {
-        format: overrideFormat ?? exportFormat,
-        includeStudyNote,
-        includeHighlights,
-        includeChat,
-        includeTranscript,
-        includeStickyNotes,
-      });
-    } finally {
-      setIsExporting(false);
-    }
+    await exportSessionDocument(targetSessionId, {
+      format: overrideFormat ?? exportFormat,
+      includeStudyNote,
+      includeHighlights,
+      includeChat,
+      includeTranscript,
+      includeStickyNotes,
+    });
   };
 
   const currentCard = effectiveCards[cardIndex] ?? null;
@@ -269,7 +248,7 @@ export const SessionNotesExportModal: React.FC = () => {
   const viewport = useViewportLayout();
   // 手机窄屏/矮横屏使用全屏页面式；平板大屏与桌面端保持类电脑弹窗体验
   const useMobilePageLayout = viewport.isCompactPhoneLayout;
-  const canClose = !isGeneratingNote && !isExporting;
+  const canClose = true;
   const notesOverscroll = useOverscrollSpring({
     enabled: (useMobilePageLayout || viewport.isMobileTouchLayout) && modalState.open,
   });
@@ -306,8 +285,26 @@ export const SessionNotesExportModal: React.FC = () => {
     includeTranscript ||
     includeStickyNotes;
 
+  const effectiveWorkspace: SessionWorkspacePayload | null = isCurrentActiveSession && activeSession
+    ? {
+        session: activeSession,
+        speakers: storeSpeakers,
+        segments: storeSegments,
+        messages: storeMessages,
+        studyNote: effectiveNote ?? undefined,
+        flashcards: effectiveCards,
+        attachments: storeAttachments,
+        stickyNotes: storeStickyNotes,
+        hasAudio: storeHasAudio,
+        audioDurationMs: storeAudioDurationMs,
+      }
+    : localWorkspace;
+  const effectiveHasAudio = Boolean(effectiveWorkspace?.hasAudio);
+  const effectiveDurationMs = Number(effectiveWorkspace?.audioDurationMs ?? 0);
+
   if (useMobilePageLayout) {
-    const tabIndex = tab === 'notes' ? 0 : tab === 'flashcards' ? 1 : 2;
+    const tabIndex =
+      tab === 'notes' ? 0 : tab === 'flashcards' ? 1 : tab === 'export' ? 2 : 3;
     return (
       <MobileSpringPage
         open={modalState.open}
@@ -359,22 +356,23 @@ export const SessionNotesExportModal: React.FC = () => {
             </button>
           </header>
 
-          {/* 三等分原生滑动指示胶囊切换栏 */}
+          {/* 四等分原生滑动指示胶囊切换栏 */}
           <div className="px-3.5 py-2.5 bg-white border-b border-[#ECEEF2] shrink-0">
-            <div className="relative grid grid-cols-3 rounded-xl bg-[#EEF0F4] p-1">
+            <div className="relative grid grid-cols-4 rounded-xl bg-[#EEF0F4] p-1">
               <div
                 aria-hidden="true"
                 style={{
                   transform: `translate3d(${tabIndex * 100}%, 0, 0)`,
                   transitionTimingFunction: 'var(--spring-snappy, cubic-bezier(0.22, 1, 0.36, 1))',
                 }}
-                className="pointer-events-none absolute top-1 bottom-1 left-1 w-[calc((100%-8px)/3)] rounded-lg bg-white shadow-xs transition-transform duration-[280ms]"
+                className="pointer-events-none absolute top-1 bottom-1 left-1 w-[calc((100%-8px)/4)] rounded-lg bg-white shadow-xs transition-transform duration-[280ms]"
               />
               {(
                 [
                   { key: 'notes', label: '精编笔记', icon: BookOpenCheck },
                   { key: 'flashcards', label: '自测闪卡', icon: Layers },
                   { key: 'export', label: '导出文档', icon: FileDown },
+                  { key: 'media', label: '音视频', icon: Clapperboard },
                 ] as const
               ).map((item) => {
                 const Icon = item.icon;
@@ -712,10 +710,22 @@ export const SessionNotesExportModal: React.FC = () => {
               )}
             </div>
           )}
+
+          {tab === 'media' && (
+            <MediaExportPanel
+              sessionId={targetSessionId ?? ''}
+              sessionTitle={sessionTitle}
+              workspace={effectiveWorkspace}
+              hasAudio={effectiveHasAudio}
+              audioDurationMs={effectiveDurationMs}
+              onBackgroundClose={closeNotesExportModal}
+            />
+          )}
             </div>
           </div>
 
           {/* 手机端固定底部主操作栏 */}
+          {tab !== 'media' && (
           <footer
             style={{ paddingBottom: 'calc(12px + var(--android-safe-bottom, 0px))' }}
             className="border-t border-[#ECEEF2] bg-white px-3.5 pt-3 shrink-0"
@@ -759,6 +769,15 @@ export const SessionNotesExportModal: React.FC = () => {
                   </>
                 )}
               </button>
+              {isGeneratingNote && (
+                <button
+                  type="button"
+                  onClick={closeNotesExportModal}
+                  className="h-11 px-3.5 rounded-xl border border-[#DEE0E3] bg-white active:bg-[#F2F3F5] text-[14px] font-medium text-[#1F2329] shrink-0 whitespace-nowrap cursor-pointer"
+                >
+                  后台运行
+                </button>
+              )}
             </div>
           )}
 
@@ -793,6 +812,15 @@ export const SessionNotesExportModal: React.FC = () => {
                   </>
                 )}
               </button>
+              {isGeneratingCards && (
+                <button
+                  type="button"
+                  onClick={closeNotesExportModal}
+                  className="h-11 px-3.5 rounded-xl border border-[#DEE0E3] bg-white active:bg-[#F2F3F5] text-[14px] font-medium text-[#1F2329] shrink-0 whitespace-nowrap cursor-pointer"
+                >
+                  后台运行
+                </button>
+              )}
             </div>
           )}
 
@@ -817,6 +845,7 @@ export const SessionNotesExportModal: React.FC = () => {
             </button>
           )}
         </footer>
+          )}
         </div>
       </MobileSpringPage>
     );
@@ -840,6 +869,7 @@ export const SessionNotesExportModal: React.FC = () => {
                 { key: 'notes', label: '全课精编笔记', icon: BookOpenCheck },
                 { key: 'flashcards', label: '巩固自测闪卡', icon: Layers },
                 { key: 'export', label: '导出课堂文档', icon: FileDown },
+                { key: 'media', label: '导出音视频', icon: Clapperboard },
               ] as const
             ).map((item) => {
               const Icon = item.icon;
@@ -884,6 +914,15 @@ export const SessionNotesExportModal: React.FC = () => {
                 </button>
               )}
 
+              {isGeneratingNote && (
+                <button
+                  type="button"
+                  onClick={closeNotesExportModal}
+                  className="h-9 px-3.5 rounded-lg border border-[#DEE0E3] bg-white hover:bg-[#F2F3F5] text-[14px] font-medium text-[#1F2329] inline-flex items-center whitespace-nowrap transition-colors cursor-pointer"
+                >
+                  后台运行
+                </button>
+              )}
               <button
                 type="button"
                 disabled={isGeneratingNote || loadingWorkspace}
@@ -902,6 +941,15 @@ export const SessionNotesExportModal: React.FC = () => {
                   </>
                 )}
               </button>
+              {isGeneratingNote && (
+                <button
+                  type="button"
+                  onClick={closeNotesExportModal}
+                  className="h-11 px-3.5 rounded-xl border border-[#DEE0E3] bg-white active:bg-[#F2F3F5] text-[14px] font-medium text-[#1F2329] shrink-0 whitespace-nowrap cursor-pointer"
+                >
+                  后台运行
+                </button>
+              )}
             </div>
           )}
 
@@ -916,6 +964,15 @@ export const SessionNotesExportModal: React.FC = () => {
                 >
                   <FileSpreadsheet className="w-4 h-4 text-[#1456F0] shrink-0" />
                   <span>导出 Anki 卡包 (.tsv)</span>
+                </button>
+              )}
+              {isGeneratingCards && (
+                <button
+                  type="button"
+                  onClick={closeNotesExportModal}
+                  className="h-9 px-3.5 rounded-lg border border-[#DEE0E3] bg-white hover:bg-[#F2F3F5] text-[14px] font-medium text-[#1F2329] inline-flex items-center whitespace-nowrap transition-colors cursor-pointer"
+                >
+                  后台运行
                 </button>
               )}
               <button
@@ -936,6 +993,15 @@ export const SessionNotesExportModal: React.FC = () => {
                   </>
                 )}
               </button>
+              {isGeneratingCards && (
+                <button
+                  type="button"
+                  onClick={closeNotesExportModal}
+                  className="h-11 px-3.5 rounded-xl border border-[#DEE0E3] bg-white active:bg-[#F2F3F5] text-[14px] font-medium text-[#1F2329] shrink-0 whitespace-nowrap cursor-pointer"
+                >
+                  后台运行
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -1105,7 +1171,7 @@ export const SessionNotesExportModal: React.FC = () => {
                 </div>
               </div>
             )
-          ) : (
+          ) : tab === 'export' ? (
             <div className="max-w-2xl mx-auto space-y-6">
               <div className="space-y-3">
                 <h3 className="text-[15px] font-semibold text-[#1F2329]">笔记与文档格式</h3>
@@ -1260,6 +1326,15 @@ export const SessionNotesExportModal: React.FC = () => {
                 </button>
               </div>
             </div>
+          ) : (
+            <MediaExportPanel
+              sessionId={targetSessionId ?? ''}
+              sessionTitle={sessionTitle}
+              workspace={effectiveWorkspace}
+              hasAudio={effectiveHasAudio}
+              audioDurationMs={effectiveDurationMs}
+              onBackgroundClose={closeNotesExportModal}
+            />
           )}
         </div>
       </div>

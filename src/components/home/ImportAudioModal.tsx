@@ -4,68 +4,6 @@ import { useAppStore } from '../../store/useAppStore';
 import type { AudioImportProgress } from '../../types/domain';
 import { Modal } from '../ui/Modal';
 
-function encodeFloat32ToWav16kMono(samples: Float32Array): Blob {
-  const sampleRate = 16000;
-  const byteLength = 44 + samples.length * 2;
-  const buffer = new ArrayBuffer(byteLength);
-  const view = new DataView(buffer);
-
-  const writeAscii = (offset: number, str: string) => {
-    for (let i = 0; i < str.length; i += 1) {
-      view.setUint8(offset + i, str.charCodeAt(i));
-    }
-  };
-
-  writeAscii(0, 'RIFF');
-  view.setUint32(4, 36 + samples.length * 2, true);
-  writeAscii(8, 'WAVE');
-  writeAscii(12, 'fmt ');
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true); // PCM
-  view.setUint16(22, 1, true); // Mono
-  view.setUint32(24, sampleRate, true);
-  view.setUint32(28, sampleRate * 2, true);
-  view.setUint16(32, 2, true);
-  view.setUint16(34, 16, true);
-  writeAscii(36, 'data');
-  view.setUint32(40, samples.length * 2, true);
-
-  let offset = 44;
-  for (let i = 0; i < samples.length; i += 1) {
-    const s = Math.max(-1, Math.min(1, samples[i]));
-    view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
-    offset += 2;
-  }
-
-  return new Blob([buffer], { type: 'audio/wav' });
-}
-
-async function transcodeTo16kWavInBrowser(file: File): Promise<{ blob: Blob; name: string }> {
-  // Small/medium files decode directly via WebAudio so Windows machines without FFmpeg still work
-  if (file.size > 140 * 1024 * 1024 || typeof AudioContext === 'undefined') {
-    return { blob: file, name: file.name };
-  }
-  const ctx = new AudioContext();
-  try {
-    const rawBuf = await file.arrayBuffer();
-    const decoded = await ctx.decodeAudioData(rawBuf.slice(0));
-    const targetLength = Math.max(1, Math.ceil(decoded.duration * 16000));
-    const offline = new OfflineAudioContext(1, targetLength, 16000);
-    const source = offline.createBufferSource();
-    source.buffer = decoded;
-    source.connect(offline.destination);
-    source.start(0);
-    const rendered = await offline.startRendering();
-    const wavBlob = encodeFloat32ToWav16kMono(rendered.getChannelData(0));
-    const stem = file.name.replace(/\.[^.]+$/, '') || 'imported_audio';
-    return { blob: wavBlob, name: `${stem}.wav` };
-  } catch {
-    return { blob: file, name: file.name };
-  } finally {
-    void ctx.close().catch(() => {});
-  }
-}
-
 function describeStage(stage?: AudioImportProgress['stage']): string {
   switch (stage) {
     case 'decoding':
@@ -82,15 +20,15 @@ function describeStage(stage?: AudioImportProgress['stage']): string {
 export const ImportAudioModal: React.FC = () => {
   const open = useAppStore((s) => s.importAudioModalOpen);
   const setImportAudioModalOpen = useAppStore((s) => s.setImportAudioModalOpen);
-  const importAudioSession = useAppStore((s) => s.importAudioSession);
-  const ensureBuiltinAsrReady = useAppStore((s) => s.ensureBuiltinAsrReady);
-  const showNotice = useAppStore((s) => s.showNotice);
+  const audioImportState = useAppStore((s) => s.audioImportState);
+  const startBackgroundAudioImport = useAppStore((s) => s.startBackgroundAudioImport);
 
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [titleDraft, setTitleDraft] = useState('');
-  const [importing, setImporting] = useState(false);
-  const [progress, setProgress] = useState<AudioImportProgress | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+
+  const importing = audioImportState.running;
+  const progress = audioImportState.progress;
 
   const handlePickFile = (file: File | undefined | null) => {
     if (!file) return;
@@ -102,45 +40,18 @@ export const ImportAudioModal: React.FC = () => {
 
   const handleStartImport = async () => {
     if (!selectedFile || importing) return;
-    setImporting(true);
-    try {
-      if (!(await ensureBuiltinAsrReady())) return;
-      setProgress({
-        stage: 'decoding',
-        downloadedBytes: 0,
-        totalBytes: selectedFile.size,
-        percent: 5,
-      });
-      const prepared = await transcodeTo16kWavInBrowser(selectedFile);
-      await importAudioSession(
-        prepared.blob,
-        {
-          fileName: prepared.name,
-          title: titleDraft.trim() || selectedFile.name.replace(/\.[^.]+$/, ''),
-        },
-        (p) => setProgress(p)
-      );
-      setSelectedFile(null);
-      setTitleDraft('');
-      setProgress(null);
-    } catch (err) {
-      showNotice(
-        'error',
-        err instanceof Error ? err.message : '导入音视频文件失败'
-      );
-    } finally {
-      setImporting(false);
-    }
+    const fileToImport = selectedFile;
+    const finalTitle = titleDraft.trim() || selectedFile.name.replace(/\.[^.]+$/, '');
+    setSelectedFile(null);
+    setTitleDraft('');
+    await startBackgroundAudioImport(fileToImport, finalTitle);
   };
 
   return (
     <Modal
       open={open}
-      onClose={() => {
-        if (!importing) {
-          setImportAudioModalOpen(false);
-        }
-      }}
+      onClose={() => setImportAudioModalOpen(false)}
+      closable={true}
       title="导入本地音视频创建课堂"
       widthClass="max-w-lg"
     >
@@ -175,13 +86,22 @@ export const ImportAudioModal: React.FC = () => {
           className="rounded-2xl border-2 border-dashed border-[#BEDAFF] bg-[#F8FAFF] hover:bg-[#EBF2FF]/60 p-6 text-center space-y-2.5 transition-colors cursor-pointer"
         >
           <div className="w-11 h-11 rounded-xl bg-[#1456F0] text-white flex items-center justify-center mx-auto">
-            {selectedFile ? (
+            {selectedFile || importing ? (
               <FileAudio className="w-5 h-5" />
             ) : (
               <Upload className="w-5 h-5" />
             )}
           </div>
-          {selectedFile ? (
+          {importing ? (
+            <div className="space-y-1">
+              <p className="text-[15px] font-semibold text-[#1F2329] break-all">
+                {audioImportState.fileName || audioImportState.title}
+              </p>
+              <p className="text-[14px] text-[#646A73]">
+                可点击「后台处理」继续其他操作，完成后将在右下角提醒
+              </p>
+            </div>
+          ) : selectedFile ? (
             <div className="space-y-1">
               <p className="text-[15px] font-semibold text-[#1F2329] break-all">
                 {selectedFile.name}
@@ -202,19 +122,20 @@ export const ImportAudioModal: React.FC = () => {
           )}
         </div>
 
-        <div className="space-y-2">
-          <label className="block text-[14px] font-medium text-[#1F2329]">
-            新课堂标题
-          </label>
-          <input
-            type="text"
-            disabled={importing}
-            value={titleDraft}
-            onChange={(e) => setTitleDraft(e.target.value)}
-            placeholder="例如：11月16日 图论与强连通分量录播"
-            className="w-full h-10 rounded-lg border border-[#DEE0E3] bg-white px-3 text-[15px] text-[#1F2329] focus:outline-none focus:border-[#1456F0]"
-          />
-        </div>
+        {!importing && (
+          <div className="space-y-2">
+            <label className="block text-[14px] font-medium text-[#1F2329]">
+              新课堂标题
+            </label>
+            <input
+              type="text"
+              value={titleDraft}
+              onChange={(e) => setTitleDraft(e.target.value)}
+              placeholder="例如：11月16日 图论与强连通分量录播"
+              className="w-full h-10 rounded-lg border border-[#DEE0E3] bg-white px-3 text-[15px] text-[#1F2329] focus:outline-none focus:border-[#1456F0]"
+            />
+          </div>
+        )}
 
         {importing && (
           <div className="rounded-xl border border-[#BEDAFF] bg-white p-4 space-y-2">
@@ -239,11 +160,10 @@ export const ImportAudioModal: React.FC = () => {
         <div className="flex flex-col-reverse sm:flex-row sm:items-center sm:justify-end gap-2.5 sm:gap-3 pt-1">
           <button
             type="button"
-            disabled={importing}
             onClick={() => setImportAudioModalOpen(false)}
-            className="min-h-10 py-2 px-4 w-full sm:w-auto rounded-lg border border-[#DEE0E3] bg-white hover:bg-[#F2F3F5] disabled:opacity-50 text-[14px] font-medium text-[#1F2329] inline-flex items-center justify-center whitespace-nowrap cursor-pointer"
+            className="min-h-10 py-2 px-4 w-full sm:w-auto rounded-lg border border-[#DEE0E3] bg-white hover:bg-[#F2F3F5] text-[14px] font-medium text-[#1F2329] inline-flex items-center justify-center whitespace-nowrap cursor-pointer"
           >
-            取消
+            {importing ? '后台处理' : '取消'}
           </button>
           <button
             type="button"

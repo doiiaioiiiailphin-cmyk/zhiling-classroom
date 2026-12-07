@@ -19,8 +19,8 @@ function formatBytes(bytes: number): string {
 
 const MODEL_COPY_BY_PROVIDER: Record<string, { title: string; sizeText: string }> = {
   'builtin-free-asr': { title: 'SenseVoice-Small 本地模型', sizeText: '约 239 MB' },
-  'local-qwen3-asr': { title: 'Qwen3-ASR 0.6B（本地旗舰）', sizeText: '约 838 MB' },
-  'local-funasr-nano': { title: 'Fun-ASR-Nano（本地抗噪/方言）', sizeText: '约 803 MB' },
+  'local-qwen3-asr': { title: 'Qwen3-ASR 0.6B（本地旗舰）', sizeText: '约 941 MB' },
+  'local-funasr-nano': { title: 'Fun-ASR-Nano（本地抗噪/方言）', sizeText: '约 716 MB' },
   'local-firered-asr2': { title: 'FireRedASR2-CTC（本地高速）', sizeText: '约 496 MB' },
 };
 
@@ -78,7 +78,7 @@ export function AddonDownloadModal() {
     <Modal
       open={stage !== 'closed'}
       onClose={close}
-      closable={!downloading}
+      closable={true}
       title="下载本地语音识别模型"
       widthClass="max-w-md"
       layerClass="z-[80]"
@@ -159,11 +159,10 @@ export function AddonDownloadModal() {
         <div className="flex flex-col-reverse sm:flex-row sm:items-center sm:justify-end gap-2.5 sm:gap-3">
           <button
             type="button"
-            disabled={downloading}
             onClick={close}
-            className="min-h-10 py-2 px-4 w-full sm:w-auto rounded-lg border border-[#DEE0E3] bg-white text-[14px] font-medium text-[#1F2329] hover:bg-[#F2F3F5] disabled:opacity-50 disabled:cursor-not-allowed inline-flex items-center justify-center whitespace-nowrap transition-colors cursor-pointer"
+            className="min-h-10 py-2 px-4 w-full sm:w-auto rounded-lg border border-[#DEE0E3] bg-white text-[14px] font-medium text-[#1F2329] hover:bg-[#F2F3F5] inline-flex items-center justify-center whitespace-nowrap transition-colors cursor-pointer"
           >
-            取消
+            {downloading ? '后台下载' : '取消'}
           </button>
           <button
             type="button"

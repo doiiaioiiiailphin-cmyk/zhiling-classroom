@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Copy, Minus, Square, X } from 'lucide-react';
+import { Minus, X } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
 import { getDesktopBridge, isAndroidPlatform, isMacPlatform } from '../../utils/desktopBridge';
 import { Tooltip } from './Tooltip';
@@ -12,17 +12,29 @@ export const WindowControls: React.FC = React.memo(() => {
   const showNotice = useAppStore((s) => s.showNotice);
 
   const busyRef = useRef(false);
+  const prevMaximizedRef = useRef(windowMaximized);
   const isMac = isMacPlatform();
   const isAndroid = isAndroidPlatform();
   const [windowFocused, setWindowFocused] = useState(
     typeof document === 'undefined' ? true : document.hasFocus()
   );
   const [groupHovered, setGroupHovered] = useState(false);
+  const [isMorphing, setIsMorphing] = useState(false);
+
+  useEffect(() => {
+    if (prevMaximizedRef.current === windowMaximized) return;
+    prevMaximizedRef.current = windowMaximized;
+    setIsMorphing(true);
+    const timer = window.setTimeout(() => setIsMorphing(false), 340);
+    return () => window.clearTimeout(timer);
+  }, [windowMaximized]);
 
   useEffect(() => {
     const onFullscreenChange = () => {
-      if (!getDesktopBridge()) {
-        setWindowMaximized(Boolean(document.fullscreenElement));
+      if (document.fullscreenElement) {
+        setWindowMaximized(true);
+      } else if (!getDesktopBridge()) {
+        setWindowMaximized(false);
       }
     };
     const onFocus = () => setWindowFocused(true);
@@ -122,8 +134,8 @@ export const WindowControls: React.FC = React.memo(() => {
           >
             <svg
               viewBox="0 0 10 10"
-              className={`w-2 h-2 transition-opacity duration-100 ${
-                groupHovered ? 'opacity-100' : 'opacity-0'
+              className={`w-2 h-2 transition-all duration-200 ease-[cubic-bezier(0.34,1.45,0.64,1)] ${
+                groupHovered ? 'opacity-100 scale-100' : 'opacity-0 scale-75'
               }`}
               aria-hidden="true"
             >
@@ -150,8 +162,8 @@ export const WindowControls: React.FC = React.memo(() => {
           >
             <svg
               viewBox="0 0 10 10"
-              className={`w-2 h-2 transition-opacity duration-100 ${
-                groupHovered ? 'opacity-100' : 'opacity-0'
+              className={`w-2 h-2 transition-all duration-200 ease-[cubic-bezier(0.34,1.45,0.64,1)] ${
+                groupHovered ? 'opacity-100 scale-100' : 'opacity-0 scale-75'
               }`}
               aria-hidden="true"
             >
@@ -178,8 +190,8 @@ export const WindowControls: React.FC = React.memo(() => {
           >
             <svg
               viewBox="0 0 10 10"
-              className={`w-2 h-2 transition-opacity duration-100 ${
-                groupHovered ? 'opacity-100' : 'opacity-0'
+              className={`w-2 h-2 transition-all duration-200 ease-[cubic-bezier(0.34,1.45,0.64,1)] ${
+                groupHovered ? 'opacity-100 scale-100' : 'opacity-0 scale-75'
               }`}
               aria-hidden="true"
             >
@@ -225,23 +237,44 @@ export const WindowControls: React.FC = React.memo(() => {
       <Tooltip content={windowMaximized ? '向下还原' : '最大化窗口'} placement="bottom">
         <button
           type="button"
+          data-testid="window-maximize-btn"
+          data-maximized={windowMaximized ? 'true' : 'false'}
           aria-label={windowMaximized ? '向下还原' : '最大化'}
           onClick={(e) => void handleToggleMaximize(e)}
-          className="w-9 h-9 rounded-lg text-[#4E5969] hover:text-[#1F2329] hover:bg-[#F2F3F5] active:bg-[#E5E6EB] active:scale-90 flex items-center justify-center transition-all duration-150 cursor-pointer"
+          className="win-max-btn w-9 h-9 rounded-lg text-[#4E5969] hover:text-[#1F2329] hover:bg-[#F2F3F5] active:bg-[#E5E6EB] active:scale-90 flex items-center justify-center transition-all duration-150 cursor-pointer"
         >
-          <span className="relative w-[15px] h-[15px] inline-flex items-center justify-center">
-            <Square
-              className={`absolute w-[15px] h-[15px] transition-all duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] ${
-                windowMaximized ? 'opacity-0 scale-75 rotate-6' : 'opacity-100 scale-100 rotate-0'
-              }`}
-              strokeWidth={1.85}
-            />
-            <Copy
-              className={`absolute w-[15px] h-[15px] transition-all duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] ${
-                windowMaximized ? 'opacity-100 scale-100 rotate-0' : 'opacity-0 scale-75 -rotate-6'
-              }`}
-              strokeWidth={1.85}
-            />
+          <span
+            className={`relative w-[15px] h-[15px] inline-flex items-center justify-center ${
+              isMorphing ? 'win-max-glyph-bounce' : ''
+            }`}
+          >
+            <svg
+              viewBox="0 0 16 16"
+              fill="none"
+              className="w-[15px] h-[15px] overflow-visible"
+              aria-hidden="true"
+            >
+              <path
+                d="M5.5 4.25V3.75C5.5 2.78 6.28 2 7.25 2H12.25C13.22 2 14 2.78 14 3.75V8.75C14 9.72 13.22 10.5 12.25 10.5H11.75"
+                stroke="currentColor"
+                strokeWidth="1.55"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                className="win-max-icon-back"
+              />
+              <rect
+                x="2.75"
+                y="2.75"
+                width="10.5"
+                height="10.5"
+                rx="2.1"
+                stroke="currentColor"
+                strokeWidth="1.55"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                className="win-max-icon-front"
+              />
+            </svg>
           </span>
         </button>
       </Tooltip>

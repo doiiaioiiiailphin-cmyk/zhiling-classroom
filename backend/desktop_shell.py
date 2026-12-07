@@ -28,6 +28,7 @@ import sys
 import threading
 import time
 import traceback
+from typing import Callable
 import urllib.error
 import urllib.request
 import webbrowser
@@ -539,6 +540,7 @@ def _show_error_dialog(message: str) -> None:
 # ==================== Win32 / DWM 原生无边框窗口与透明字幕小窗支持 ====================
 
 _HOOKED_WNDPROCS: dict[int, object] = {}
+_MAIN_MAXIMIZED_CALLBACKS: dict[int, Callable[[bool], None]] = {}
 
 if sys.platform == "win32":
     class _MONITORINFO(ctypes.Structure):
@@ -829,6 +831,17 @@ def _apply_win32_main_native_frameless(hwnd: int) -> bool:
                         _u32.FillRect(hdc, ctypes.byref(ps.rcPaint), bg_brush)
                         _u32.EndPaint(h, ctypes.byref(ps))
                         return 0
+
+                    if msg == 0x0005:  # WM_SIZE
+                        res = _u32.CallWindowProcW(orig_proc, h, msg, wp, lp)
+                        if wp in (0, 2):  # SIZE_RESTORED=0, SIZE_MAXIMIZED=2
+                            cb_max = _MAIN_MAXIMIZED_CALLBACKS.get(int(h))
+                            if cb_max is not None:
+                                try:
+                                    cb_max(wp == 2)
+                                except Exception:
+                                    pass
+                        return res
 
                     return _u32.CallWindowProcW(orig_proc, h, msg, wp, lp)
 
@@ -1210,6 +1223,7 @@ def main() -> None:
 
     windows: dict[str, object] = {
         "maximized": False,
+        "maximized_dispatched": None,
         "normal_rect": None,
         "op": None,
         "drag_token": 0,
@@ -1239,6 +1253,29 @@ def main() -> None:
             )
         except Exception:
             pass
+
+    def notify_main_maximized(is_max: bool, *, force: bool = False) -> bool:
+        val = bool(is_max)
+        windows["maximized"] = val
+        if force or windows.get("maximized_dispatched") != val:
+            windows["maximized_dispatched"] = val
+            threading.Thread(
+                target=dispatch_js_event,
+                args=("main", "zhiling:window-maximized", "true" if val else "false"),
+                daemon=True,
+            ).start()
+        return val
+
+    def sync_main_maximized_from_native(*, force: bool = False) -> bool:
+        if sys.platform != "win32":
+            return bool(windows.get("maximized"))
+        hwnd = get_hwnd("main")
+        if not hwnd:
+            return bool(windows.get("maximized"))
+        h_wnd = wintypes.HWND(hwnd)
+        if _u32.IsIconic(h_wnd):
+            return bool(windows.get("maximized"))
+        return notify_main_maximized(bool(_u32.IsZoomed(h_wnd)), force=force)
 
     def configure_native_webview(win_obj, *, is_main: bool) -> dict[str, object]:
         """按平台开启原生逐像素真透明合成、无边框圆角保护与权限放行。"""
@@ -1289,6 +1326,7 @@ def main() -> None:
                     cur_style = int(_u32.GetWindowLongPtrW(wintypes.HWND(hwnd), -16) or 0)
                     req_mask = 0x00C00000 | 0x00080000 | 0x00040000 | 0x00020000 | 0x00010000
                     diag["win32StyleOk"] = (cur_style & req_mask) == req_mask and (cur_style & 0x80000000) == 0
+                    _MAIN_MAXIMIZED_CALLBACKS[hwnd] = lambda is_max: notify_main_maximized(is_max)
                 else:
                     _apply_dwm_alpha_and_frameless(hwnd)
                     diag["alphaComposited"] = hwnd in _HOOKED_WNDPROCS
@@ -1318,16 +1356,13 @@ def main() -> None:
                                 native.WindowState == WinForms.FormWindowState.Maximized
                                 or _u32.IsZoomed(wintypes.HWND(cur_hwnd))
                             )
-                            if is_max != bool(windows.get("maximized")):
-                                windows["maximized"] = is_max
-                                threading.Thread(
-                                    target=dispatch_js_event,
-                                    args=("main", "zhiling:window-maximized", "true" if is_max else "false"),
-                                    daemon=True,
-                                ).start()
+                            notify_main_maximized(is_max)
 
                     native.Activated += _on_state_or_activate
                     native.Resize += _on_state_or_activate
+
+                if is_main:
+                    sync_main_maximized_from_native(force=True)
 
                 core = getattr(getattr(native, "webview", None), "CoreWebView2", None)
                 if core is not None:
@@ -1423,6 +1458,14 @@ def main() -> None:
                 main_win.minimize()  # type: ignore[attr-defined]
 
         def is_window_maximized(self) -> bool:
+            if sys.platform == "win32":
+                hwnd = get_hwnd("main")
+                if hwnd:
+                    h_wnd = wintypes.HWND(hwnd)
+                    if not _u32.IsIconic(h_wnd):
+                        live = bool(_u32.IsZoomed(h_wnd))
+                        windows["maximized"] = live
+                        return live
             return bool(windows.get("maximized"))
 
         def prepare_maximize_transition(self) -> dict[str, object]:
@@ -1451,6 +1494,12 @@ def main() -> None:
             windows["maximized"] = next_max
             # WM_SYSCOMMAND: SC_RESTORE (0xF120) / SC_MAXIMIZE (0xF030)，触发 Windows 原生 DWM 最大化/还原动画
             _u32.PostMessageW(wintypes.HWND(hwnd), 0x0112, 0xF120 if was_max else 0xF030, 0)
+
+            def _reconcile() -> None:
+                time.sleep(0.12)
+                sync_main_maximized_from_native(force=True)
+
+            threading.Thread(target=_reconcile, name="zhiling-max-reconcile", daemon=True).start()
             return next_max
 
         def close_window(self) -> None:
@@ -1544,8 +1593,7 @@ def main() -> None:
                                     _set_window_rect(hwnd, rx, ry, rw, rh)
                                 finally:
                                     _set_dwm_transitions_disabled(hwnd, False)
-                                windows["maximized"] = False
-                                dispatch_js_event("main", "zhiling:window-maximized", "false")
+                                notify_main_maximized(False, force=True)
                         else:
                             _move_window_only(hwnd, rx + (cx - start_cx), ry + (cy - start_cy))
                         last_cx, last_cy = cx, cy
@@ -1563,8 +1611,10 @@ def main() -> None:
                         work = _get_monitor_work_area(hwnd)
                         cur_now = _get_window_rect(hwnd)
                         if work and cur_now and end_cy <= work[1] + 4:
-                            windows["maximized"] = True
                             _u32.PostMessageW(wintypes.HWND(hwnd), 0x0112, 0xF030, 0)
+                            notify_main_maximized(True, force=True)
+                            time.sleep(0.12)
+                            sync_main_maximized_from_native(force=True)
 
             threading.Thread(target=_drag_loop, name="zhiling-win32-drag", daemon=True).start()
             return True
@@ -1929,6 +1979,48 @@ def main() -> None:
             except Exception:
                 return None
 
+        def save_exported_media_job(self, filename: str, job_id: str) -> str | None:
+            """直接拷贝后台暂存的大体积导出音频/视频文件到用户指定路径（避免 Base64 传输）。"""
+            if sys.platform == "darwin":
+                from desktop_macos import save_macos_exported_file
+
+                media_svc = getattr(fastapi_app.state, "media_export", None)
+                if media_svc is None:
+                    return None
+                try:
+                    src_path, safe_name, _mime = media_svc.get_job_file(job_id)
+                    return save_macos_exported_file(
+                        windows.get("main"), filename or safe_name, src_path.read_bytes()
+                    )
+                except Exception:
+                    return None
+            main_win = windows.get("main")
+            media_svc = getattr(fastapi_app.state, "media_export", None)
+            if main_win is None or media_svc is None:
+                return None
+            try:
+                src_path, default_name, _mime = media_svc.get_job_file(job_id)
+                safe_name = Path(filename or default_name).name
+                save_dialog = getattr(webview, "FileDialog", None)
+                dialog_type = save_dialog.SAVE if save_dialog is not None else getattr(webview, "SAVE_DIALOG", 30)
+                result = main_win.create_file_dialog(  # type: ignore[attr-defined]
+                    dialog_type,
+                    save_filename=safe_name,
+                )
+                target: str | None = None
+                if isinstance(result, str) and result.strip():
+                    target = result
+                elif isinstance(result, (list, tuple)) and result:
+                    target = str(result[0])
+                if not target:
+                    return ""
+                out_path = Path(target)
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_path, out_path)
+                return str(out_path)
+            except Exception:
+                return None
+
         def quit_for_update(self) -> bool:
             """热更新脚本拉起后极速退出桌面宿主与后端服务，缩短等待时间并确保 100% 释放文件句柄。"""
             fastapi_app.state.shutting_down = True
@@ -2054,6 +2146,7 @@ def main() -> None:
     def on_main_closed() -> None:
         h = get_hwnd("main")
         _HOOKED_WNDPROCS.pop(h, None)
+        _MAIN_MAXIMIZED_CALLBACKS.pop(h, None)
         mini_win = windows.pop("mini", None)
         if mini_win is not None:
             try:

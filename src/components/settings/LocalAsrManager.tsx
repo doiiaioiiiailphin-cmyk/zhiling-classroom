@@ -5,7 +5,6 @@ import { useAppStore } from '../../store/useAppStore';
 import type {
   LocalAsrCatalogStatus,
   LocalAsrModelStatus,
-  OpenCodeDownloadProgress,
 } from '../../types/domain';
 import { ProviderIcon } from '../icons/ProviderIcons';
 import { Switch } from '../ui/Switch';
@@ -39,38 +38,16 @@ export const LocalAsrManager: React.FC<LocalAsrManagerProps> = ({
   onTogglePostSegmentRefinement,
 }) => {
   const showNotice = useAppStore((s) => s.showNotice);
-  const [downloadingId, setDownloadingId] = useState<string | null>(null);
-  const [progress, setProgress] = useState<OpenCodeDownloadProgress | null>(null);
+  const localAsrDownloads = useAppStore((s) => s.localAsrDownloads);
+  const startLocalAsrModelDownload = useAppStore((s) => s.startLocalAsrModelDownload);
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
   const handleDownload = async (item: LocalAsrModelStatus) => {
-    if (downloadingId) return;
-    setDownloadingId(item.id);
-    setProgress({
-      stage: 'connecting',
-      downloadedBytes: 0,
-      totalBytes: item.expectedBytes,
-      percent: 0,
-    });
-    try {
-      await api.streamDownloadLocalAsrModel(
-        item.id,
-        selectedDriveDir || undefined,
-        (next) => setProgress(next)
-      );
-      const updated = await api.getLocalAsrCatalog();
-      onCatalogChange(updated);
-      showNotice('info', `「${item.name}」已下载并就绪`);
-    } catch (err) {
-      showNotice('error', err instanceof Error ? err.message : `下载「${item.name}」失败，请重试`);
-    } finally {
-      setDownloadingId(null);
-      setProgress(null);
-    }
+    await startLocalAsrModelDownload(item, selectedDriveDir || undefined);
   };
 
   const handleDelete = async (item: LocalAsrModelStatus) => {
-    if (deletingId || downloadingId) return;
+    if (deletingId || localAsrDownloads[item.id]) return;
     setDeletingId(item.id);
     try {
       const updated = await api.deleteLocalAsrModel(item.id);
@@ -93,16 +70,18 @@ export const LocalAsrManager: React.FC<LocalAsrManagerProps> = ({
   }
 
   const effectiveDir = selectedDriveDir || catalog.preferredBaseDir;
+  const anyDownloading = Object.keys(localAsrDownloads).length > 0;
 
   const renderDownloadBar = (item: LocalAsrModelStatus) => {
-    if (downloadingId !== item.id) return null;
-    const pct = progress ? Math.min(100, Math.max(0, progress.percent)) : 0;
+    const progress = localAsrDownloads[item.id];
+    if (!progress) return null;
+    const pct = Math.min(100, Math.max(0, progress.percent));
     const stageText =
-      progress?.stage === 'verifying'
+      progress.stage === 'verifying'
         ? '正在校验并解压模型...'
-        : progress?.stage === 'starting'
+        : progress.stage === 'starting'
           ? '正在加载验证引擎...'
-          : '正在下载...';
+          : '正在后台下载...';
     return (
       <div className="mt-2.5 space-y-1.5 rounded-lg bg-[#F5F8FF] border border-[#D4E2FF] px-3 py-2">
         <div className="flex items-center justify-between text-[13px]">
@@ -112,7 +91,7 @@ export const LocalAsrManager: React.FC<LocalAsrManagerProps> = ({
           </span>
           <span className="text-[#1F2329] font-semibold tabular-nums">
             {pct}%
-            {progress && progress.totalBytes > 0
+            {progress.totalBytes > 0
               ? ` · ${formatSize(progress.downloadedBytes)} / ${formatSize(progress.totalBytes)}`
               : ''}
           </span>
@@ -122,6 +101,9 @@ export const LocalAsrManager: React.FC<LocalAsrManagerProps> = ({
             className="h-full rounded-full bg-[#1456F0] transition-[width] duration-200"
             style={{ width: `${pct}%` }}
           />
+        </div>
+        <div className="text-[12px] text-[#646A73]">
+          关闭设置或切换页面将在后台继续下载，可在右下角查看进度
         </div>
       </div>
     );
@@ -148,7 +130,7 @@ export const LocalAsrManager: React.FC<LocalAsrManagerProps> = ({
               <button
                 key={drive.id}
                 type="button"
-                disabled={Boolean(downloadingId)}
+                disabled={anyDownloading}
                 onClick={() => onChangeDriveDir(drive.recommendedDir)}
                 className={`px-3 py-2.5 rounded-xl border text-left transition-all cursor-pointer flex items-center justify-between gap-2 disabled:opacity-60 ${
                   active
@@ -179,7 +161,8 @@ export const LocalAsrManager: React.FC<LocalAsrManagerProps> = ({
         <div className="space-y-2.5">
           {catalog.models.map((model) => {
             const isCurrent = model.providerId === selectedProviderId;
-            const busyThis = downloadingId === model.id || deletingId === model.id;
+            const modelDownloading = Boolean(localAsrDownloads[model.id]);
+            const busyThis = modelDownloading || deletingId === model.id;
             return (
               <div
                 key={model.id}
@@ -251,7 +234,7 @@ export const LocalAsrManager: React.FC<LocalAsrManagerProps> = ({
                         )}
                         <button
                           type="button"
-                          disabled={busyThis || Boolean(downloadingId)}
+                          disabled={busyThis}
                           onClick={() => void handleDelete(model)}
                           title={`删除「${model.name}」释放磁盘空间`}
                           className="h-8 px-2.5 rounded-lg border border-[#F5C2C0] bg-white text-[#D83931] text-[13px] font-medium hover:bg-[#FEECEC] disabled:opacity-50 inline-flex items-center gap-1 transition-colors cursor-pointer"
@@ -267,16 +250,16 @@ export const LocalAsrManager: React.FC<LocalAsrManagerProps> = ({
                     ) : (
                       <button
                         type="button"
-                        disabled={Boolean(downloadingId)}
+                        disabled={modelDownloading}
                         onClick={() => void handleDownload(model)}
                         className="h-8 px-3 rounded-lg bg-[#1456F0] text-white text-[13px] font-medium hover:bg-[#3370FF] disabled:opacity-50 inline-flex items-center gap-1.5 transition-colors cursor-pointer"
                       >
-                        {downloadingId === model.id ? (
+                        {modelDownloading ? (
                           <Loader2 className="w-3.5 h-3.5 animate-spin" />
                         ) : (
                           <Download className="w-3.5 h-3.5" />
                         )}
-                        <span>下载</span>
+                        <span>{modelDownloading ? '下载中' : '下载'}</span>
                       </button>
                     )}
                   </div>
@@ -324,7 +307,7 @@ export const LocalAsrManager: React.FC<LocalAsrManagerProps> = ({
               {addon.installed ? (
                 <button
                   type="button"
-                  disabled={Boolean(downloadingId) || deletingId === addon.id}
+                  disabled={Boolean(localAsrDownloads[addon.id]) || deletingId === addon.id}
                   onClick={() => void handleDelete(addon)}
                   className="h-8 px-2.5 rounded-lg border border-[#F5C2C0] bg-white text-[#D83931] text-[13px] font-medium hover:bg-[#FEECEC] disabled:opacity-50 inline-flex items-center gap-1 shrink-0 transition-colors cursor-pointer"
                 >
@@ -338,12 +321,16 @@ export const LocalAsrManager: React.FC<LocalAsrManagerProps> = ({
               ) : (
                 <button
                   type="button"
-                  disabled={Boolean(downloadingId)}
+                  disabled={Boolean(localAsrDownloads[addon.id])}
                   onClick={() => void handleDownload(addon)}
                   className="h-8 px-3 rounded-lg border border-[#1456F0] bg-white text-[#1456F0] text-[13px] font-medium hover:bg-[#F0F5FF] disabled:opacity-50 inline-flex items-center gap-1.5 shrink-0 transition-colors cursor-pointer"
                 >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>下载启用</span>
+                  {localAsrDownloads[addon.id] ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Download className="w-3.5 h-3.5" />
+                  )}
+                  <span>{localAsrDownloads[addon.id] ? '下载中' : '下载启用'}</span>
                 </button>
               )}
             </div>

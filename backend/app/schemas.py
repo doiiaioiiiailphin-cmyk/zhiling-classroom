@@ -677,3 +677,12 @@ class CorrectedEvent(WireModel):
 class HighlightsEvent(WireModel):
     segment_id: Id
     highlights: list[Highlight]
+
+
+class AudioExportRequest(WireModel):
+    denoise: StrictBool = False
+
+
+class MediaExportUploadInit(WireModel):
+    filename: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
+    mime_type: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)] = "application/octet-stream"

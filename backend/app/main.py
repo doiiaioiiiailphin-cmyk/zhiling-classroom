@@ -27,6 +27,7 @@ from .services.attachments import AttachmentStorage
 from .services.audio import AudioStorage
 from .services.builtin_asr import BuiltinAsrRuntime
 from .services.classroom_ai import ClassroomAI
+from .services.media_export import MediaExportService
 from .services.sandbox import SandboxManager
 from .services.stream import ClassroomStreams
 from .services.updater import AppUpdaterService
@@ -191,6 +192,7 @@ def create_app(
                 builtin_asr = BuiltinAsrRuntime(builtin_asr_dir or data_dir / "addons" / "builtin-free-asr")
                 streams = ClassroomStreams(repo, settings, client, locks, audio, ai, builtin_asr)
                 addons = WebRtcAec3AddonManager(data_dir / "addons")
+                media_export = MediaExportService(data_dir)
                 updater = AppUpdaterService(data_dir, client)
                 win_audio = WindowsAudioBackend()
                 app.state.repo = repo
@@ -203,6 +205,7 @@ def create_app(
                 app.state.ai = ai
                 app.state.streams = streams
                 app.state.addons = addons
+                app.state.media_export = media_export
                 app.state.updater = updater
                 app.state.builtin_asr = builtin_asr
                 app.state.win_audio = win_audio

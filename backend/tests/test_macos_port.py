@@ -920,6 +920,32 @@ class MacOSPortTests(unittest.TestCase):
                 self.assertEqual(runtime._recognizers, {})
                 self.assertEqual(runtime.unload(), 0)
 
+    def test_windows_maximize_state_sync_and_morph_button(self):
+        repo_root = Path(__file__).resolve().parents[2]
+        shell_src = (repo_root / "backend" / "desktop_shell.py").read_text(encoding="utf-8")
+        app_src = (repo_root / "src" / "App.tsx").read_text(encoding="utf-8")
+        controls_src = (
+            repo_root / "src" / "components" / "ui" / "WindowControls.tsx"
+        ).read_text(encoding="utf-8")
+        css_src = (repo_root / "src" / "styles" / "index.css").read_text(encoding="utf-8")
+
+        for token in (
+            "0x0005",
+            "_MAIN_MAXIMIZED_CALLBACKS",
+            "notify_main_maximized",
+            "sync_main_maximized_from_native",
+            "live = bool(_u32.IsZoomed(h_wnd))",
+        ):
+            self.assertIn(token, shell_src)
+
+        self.assertIn("window.addEventListener('resize', onResize)", app_src)
+        self.assertIn("bridge?.is_window_maximized", app_src)
+
+        for token in ("data-maximized=", "win-max-icon-back", "win-max-icon-front"):
+            self.assertIn(token, controls_src)
+        self.assertIn(".win-max-icon-front", css_src)
+        self.assertIn(".win-max-icon-back", css_src)
+
 
 if __name__ == "__main__":
     unittest.main()
