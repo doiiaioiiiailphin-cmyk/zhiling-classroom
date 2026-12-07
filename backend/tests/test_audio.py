@@ -12,8 +12,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from backend.app.services.audio import AudioArchive, WebmDecoder, decode_media_to_pcm16k
+from backend.app.services.audio import (
+    AudioArchive, WAV_HEADER, WebmDecoder, decode_media_file_to_archive, decode_media_to_pcm16k,
+)
 from backend.app.services.stream import ClassroomConnection
+from backend.desktop_shell import should_reload_on_webview_process_failed
 
 
 class AudioTests(unittest.IsolatedAsyncioTestCase):
@@ -119,3 +122,69 @@ class AudioTests(unittest.IsolatedAsyncioTestCase):
             pcm = await decode_media_to_pcm16k(mp4_path.read_bytes(), "clip.mp4")
         self.assertGreaterEqual(len(pcm), 10_000)
         self.assertTrue(any(pcm))
+
+    async def test_decode_media_file_to_archive_large_290mb_wav(self):
+        sr = 48000
+        one_sec_frames = sr
+        one_sec_block = bytearray()
+        for i in range(one_sec_frames):
+            val = int(math.sin(2.0 * math.pi * 440.0 * i / sr) * 10000)
+            one_sec_block.extend(struct.pack("<hh", val, val))
+        # 1560 秒 48kHz stereo 16-bit WAV ≈ 299.5 MB (> 280 MiB，超过 260 MB 旧上限)
+        total_seconds = 1560
+        with tempfile.TemporaryDirectory() as tmp:
+            src_wav = Path(tmp) / "huge_lecture.wav"
+            dst_wav = Path(tmp) / "archive.wav"
+            with wave.open(str(src_wav), "wb") as wf:
+                wf.setnchannels(2)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                # 一次性写入倍增块以快速生成 291 MB 测试音频
+                ten_sec_block = bytes(one_sec_block) * 10
+                for _ in range(total_seconds // 10):
+                    wf.writeframesraw(ten_sec_block)
+
+            src_size = src_wav.stat().st_size
+            self.assertGreater(src_size, 280 * 1024 * 1024)
+
+            progress_ticks: list[tuple[int, int]] = []
+            t0 = time.monotonic()
+            pcm_bytes = await decode_media_file_to_archive(
+                src_wav,
+                dst_wav,
+                "huge_lecture.wav",
+                on_progress=lambda d, tot: progress_ticks.append((d, tot)),
+            )
+            elapsed = time.monotonic() - t0
+            self.assertEqual(pcm_bytes, total_seconds * 16000 * 2)
+            self.assertEqual(dst_wav.stat().st_size, WAV_HEADER.size + pcm_bytes)
+            self.assertGreaterEqual(len(progress_ticks), 2)
+            self.assertLess(elapsed, 20.0)
+            with wave.open(str(dst_wav), "rb") as out_wf:
+                self.assertEqual((out_wf.getnchannels(), out_wf.getsampwidth(), out_wf.getframerate()), (1, 2, 16000))
+                sample_head = out_wf.readframes(1000)
+                self.assertTrue(any(sample_head))
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg optional for IEEE float WAV fallback")
+    async def test_decode_media_file_to_archive_float32_wav_ffmpeg_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            float_wav = Path(tmp) / "float32.wav"
+            dst_wav = Path(tmp) / "archive.wav"
+            await asyncio.to_thread(subprocess.check_call, [
+                "ffmpeg", "-y", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i",
+                "sine=frequency=440:sample_rate=44100:duration=0.5",
+                "-c:a", "pcm_f32le", "-f", "wav", str(float_wav),
+            ])
+            pcm_bytes = await decode_media_file_to_archive(float_wav, dst_wav, "float32.wav")
+            self.assertGreaterEqual(pcm_bytes, 14_000)
+            self.assertTrue(dst_wav.is_file())
+
+    def test_webview_process_failed_reload_policy(self):
+        self.assertFalse(should_reload_on_webview_process_failed("GpuProcessExited"))
+        self.assertFalse(should_reload_on_webview_process_failed("UtilityProcessExited"))
+        self.assertFalse(should_reload_on_webview_process_failed("FrameRenderProcessExited"))
+        self.assertFalse(should_reload_on_webview_process_failed("RenderProcessUnresponsive"))
+        self.assertFalse(should_reload_on_webview_process_failed("unknown"))
+        self.assertFalse(should_reload_on_webview_process_failed(""))
+        self.assertTrue(should_reload_on_webview_process_failed("BrowserProcessExited"))
+        self.assertTrue(should_reload_on_webview_process_failed("RenderProcessExited"))

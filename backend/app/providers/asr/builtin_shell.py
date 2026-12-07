@@ -12,9 +12,11 @@ import asyncio
 from collections import deque
 from collections.abc import AsyncIterator, Sequence
 import logging
+from pathlib import Path
 import time
 
 from ...errors import AppError
+from ...services.audio import WAV_HEADER
 from ...services.builtin_asr import (
     DEFAULT_MODEL_ID,
     BuiltinAsrRuntime,
@@ -169,6 +171,176 @@ def segment_pcm_for_batch(
             except Exception as exc:
                 logger.warning("Silero VAD batch segmentation failed, falling back to energy threshold: %s", exc)
     return _segment_pcm_energy(pcm)
+
+
+def _drain_vad_ranges_into(vad, out: list[tuple[int, int]]) -> int:
+    """从 VoiceActivityDetector 弹出已完成语音段，仅记录 (start_ms, end_ms) 起止时间戳并立刻释放采样内存。"""
+    added = 0
+    while not vad.empty():
+        seg = vad.front
+        samples = seg.samples
+        sample_count = len(samples)
+        start_sample = int(getattr(seg, "start", 0))
+        vad.pop()
+        if sample_count >= _SAMPLES_PER_MS * _MIN_SPEECH_MS:
+            start_ms = max(0, start_sample // _SAMPLES_PER_MS)
+            end_ms = start_ms + (sample_count // _SAMPLES_PER_MS)
+            out.append((start_ms, end_ms))
+            added += 1
+    return added
+
+
+def _segment_wav_archive_energy(archive_path: Path) -> list[tuple[int, int]]:
+    """流式遍历磁盘 WAV Archive，按能量门限生成 (start_ms, end_ms) 分段列表（恒定低内存）。"""
+    segments: list[tuple[int, int]] = []
+    step = BYTES_PER_MS * 20
+    in_speech = False
+    cursor_ms = 0
+    segment_start_ms = 0
+    pre_ms_avail = 0
+    speech_ms = 0
+    silence_ms = 0
+    pre_max_ms = _PRE_ROLL_CHUNKS * 20
+
+    with archive_path.open("rb") as fh:
+        fh.seek(WAV_HEADER.size)
+        carry = b""
+        while True:
+            block = fh.read(65_536)
+            if not block:
+                break
+            buf = carry + block if carry else block
+            usable = (len(buf) // step) * step
+            carry = buf[usable:]
+            for pos in range(0, usable, step):
+                chunk = buf[pos : pos + step]
+                chunk_ms = len(chunk) // BYTES_PER_MS
+                has_voice = pcm_has_speech(chunk)
+                if not in_speech:
+                    if has_voice:
+                        in_speech = True
+                        segment_start_ms = max(0, cursor_ms - min(pre_max_ms, pre_ms_avail))
+                        speech_ms = chunk_ms
+                        silence_ms = 0
+                        pre_ms_avail = 0
+                    else:
+                        pre_ms_avail = min(pre_max_ms, pre_ms_avail + chunk_ms)
+                    cursor_ms += chunk_ms
+                    continue
+
+                cursor_ms += chunk_ms
+                if has_voice:
+                    speech_ms += chunk_ms
+                    silence_ms = 0
+                else:
+                    silence_ms += chunk_ms
+
+                utterance_ms = max(0, cursor_ms - segment_start_ms)
+                should_finalize = (
+                    silence_ms >= _ENDPOINT_SILENCE_MS
+                    or utterance_ms >= _HARD_MAX_UTTERANCE_MS
+                    or (utterance_ms >= _SOFT_MAX_UTTERANCE_MS and silence_ms >= _SOFT_SILENCE_MS)
+                )
+                if should_finalize:
+                    end_ms = max(segment_start_ms, cursor_ms - min(silence_ms, _ENDPOINT_SILENCE_MS))
+                    if speech_ms >= _MIN_SPEECH_MS and end_ms > segment_start_ms:
+                        segments.append((segment_start_ms, end_ms))
+                    in_speech = False
+                    speech_ms = 0
+                    silence_ms = 0
+        if len(carry) >= 2:
+            tail = carry[: len(carry) & ~1]
+            chunk_ms = max(1, len(tail) // BYTES_PER_MS)
+            has_voice = pcm_has_speech(tail)
+            if not in_speech and has_voice:
+                in_speech = True
+                segment_start_ms = max(0, cursor_ms - min(pre_max_ms, pre_ms_avail))
+                speech_ms = chunk_ms
+                silence_ms = 0
+            elif in_speech:
+                if has_voice:
+                    speech_ms += chunk_ms
+                    silence_ms = 0
+                else:
+                    silence_ms += chunk_ms
+            cursor_ms += chunk_ms
+
+    if in_speech and speech_ms >= _MIN_SPEECH_MS:
+        end_ms = max(segment_start_ms, cursor_ms - min(silence_ms, _ENDPOINT_SILENCE_MS))
+        if end_ms > segment_start_ms:
+            segments.append((segment_start_ms, end_ms))
+    return segments
+
+
+def segment_wav_archive_for_batch(
+    archive_path: Path,
+    runtime: BuiltinAsrRuntime,
+) -> tuple[bool, list[tuple[int, int]]]:
+    """
+    流式遍历磁盘 16kHz WAV Archive，仅返回 (used_vad, [(start_ms, end_ms), ...])，
+    避免将数小时整段音频 float 列表缓存在内存中。
+    """
+    if not archive_path.is_file() or archive_path.stat().st_size <= WAV_HEADER.size:
+        return False, []
+
+    create_vad = getattr(runtime, "create_vad", None)
+    if callable(create_vad):
+        try:
+            vad = create_vad(16000)
+        except Exception as exc:
+            logger.warning(
+                "Failed initializing Silero VAD for batch archive import, falling back to energy threshold: %s",
+                exc,
+            )
+            vad = None
+        if vad is not None:
+            try:
+                vad_ranges: list[tuple[int, int]] = []
+                tail_floats: list[float] = []
+                read_bytes = 320_000  # 10s @ 16kHz int16 mono
+                with archive_path.open("rb") as fh:
+                    fh.seek(WAV_HEADER.size)
+                    carry = b""
+                    while True:
+                        block = fh.read(read_bytes)
+                        if not block:
+                            break
+                        buf = carry + block if carry else block
+                        usable = len(buf) & ~1
+                        carry = buf[usable:]
+                        if not usable:
+                            continue
+                        floats = pcm16le_to_floats(buf[:usable])
+                        float_list = _to_float_list(floats)
+                        if tail_floats:
+                            tail_floats.extend(float_list)
+                            combined = tail_floats
+                        else:
+                            combined = float_list
+                        total_len = len(combined)
+                        pos = 0
+                        while pos + _VAD_WINDOW_SIZE <= total_len:
+                            vad.accept_waveform(combined[pos : pos + _VAD_WINDOW_SIZE])
+                            _drain_vad_ranges_into(vad, vad_ranges)
+                            pos += _VAD_WINDOW_SIZE
+                        tail_floats = list(combined[pos:]) if pos < total_len else []
+
+                if tail_floats:
+                    if len(tail_floats) < _VAD_WINDOW_SIZE:
+                        tail_floats.extend([0.0] * (_VAD_WINDOW_SIZE - len(tail_floats)))
+                    vad.accept_waveform(tail_floats[:_VAD_WINDOW_SIZE])
+                    _drain_vad_ranges_into(vad, vad_ranges)
+                vad.flush()
+                _drain_vad_ranges_into(vad, vad_ranges)
+                if vad_ranges:
+                    return True, vad_ranges
+            except Exception as exc:
+                logger.warning(
+                    "Silero VAD batch archive segmentation failed, falling back to energy threshold: %s",
+                    exc,
+                )
+
+    return False, _segment_wav_archive_energy(archive_path)
 
 
 class BuiltinFreeAsrAdapter(ASRStreamAdapter):

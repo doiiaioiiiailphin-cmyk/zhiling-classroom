@@ -78,6 +78,12 @@ class SessionCreate(WireModel):
     folder_id: Id | None = None
 
 
+class ImportAudioPathRequest(WireModel):
+    file_path: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2048)]
+    title: Annotated[str, StringConstraints(strip_whitespace=True, max_length=200)] | None = None
+    folder_id: Id | None = None
+
+
 class SessionPatch(WireModel):
     title: Name | None = None
     folder_id: Id | None = None

@@ -217,6 +217,74 @@ async function requestSse<T>(
   return donePayload;
 }
 
+async function consumeAudioImportSse(
+  response: Response,
+  onProgress?: (progress: AudioImportProgress) => void,
+  onOpenCodeRequired?: () => void
+): Promise<SessionWorkspacePayload> {
+  if (!response.ok) {
+    let detail = `导入失败 (HTTP ${response.status})`;
+    try {
+      const err = (await response.json()) as { error?: { message?: string } };
+      if (err?.error?.message) detail = err.error.message;
+    } catch {
+      // ignore
+    }
+    throw new Error(detail);
+  }
+  if (!response.body) throw new Error('当前环境不支持流式导入进度读取');
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+  let donePayload: SessionWorkspacePayload | undefined;
+
+  const consume = (rawFrame: string) => {
+    const lines = rawFrame
+      .split('\n')
+      .filter((l) => l.startsWith('data:'))
+      .map((l) => l.slice(5).trimStart());
+    if (lines.length === 0) return;
+    const parsed = JSON.parse(lines.join('\n')) as SseServerFrame<SessionWorkspacePayload>;
+    if (parsed.type === 'error') {
+      throw new Error(parsed.error?.message || '音频导入处理失败');
+    }
+    if (parsed.type === 'progress') {
+      onProgress?.({
+        stage: parsed.stage as AudioImportProgress['stage'],
+        downloadedBytes: parsed.downloadedBytes,
+        totalBytes: parsed.totalBytes,
+        percent: parsed.percent,
+      });
+    } else if (parsed.type === 'opencode-required') {
+      onOpenCodeRequired?.();
+    } else if (parsed.type === 'done') {
+      donePayload = parsed.data;
+    }
+  };
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+      let idx = buffer.indexOf('\n\n');
+      while (idx !== -1) {
+        consume(buffer.slice(0, idx));
+        buffer = buffer.slice(idx + 2);
+        idx = buffer.indexOf('\n\n');
+      }
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) consume(buffer.replace(/\r\n/g, '\n'));
+  } finally {
+    reader.releaseLock();
+  }
+
+  if (!donePayload) throw new Error('音频导入连接提前中断');
+  return donePayload;
+}
+
 export const api = {
   // ---------------- 文件夹管理 ----------------
   listFolders(): Promise<FolderItem[]> {
@@ -607,67 +675,45 @@ export const api = {
         body: file,
       }
     );
-    if (!response.ok) {
-      let detail = `导入失败 (HTTP ${response.status})`;
-      try {
-        const err = (await response.json()) as { error?: { message?: string } };
-        if (err?.error?.message) detail = err.error.message;
-      } catch {
-        // ignore
-      }
-      throw new Error(detail);
+    return consumeAudioImportSse(response, onProgress, onOpenCodeRequired);
+  },
+
+  async streamImportAudioPath(
+    options: {
+      filePath: string;
+      fileName: string;
+      sizeBytes?: number;
+      title?: string;
+      folderId?: string | null;
+    },
+    onProgress?: (progress: AudioImportProgress) => void,
+    onOpenCodeRequired?: () => void
+  ): Promise<SessionWorkspacePayload> {
+    if (IS_MOCK_MODE) {
+      const dummy = new Blob([new Uint8Array(Math.min(1024, options.sizeBytes ?? 1024))]);
+      return mockAdapter.streamImportAudio(
+        dummy,
+        {
+          fileName: options.fileName,
+          title: options.title,
+          folderId: options.folderId,
+        },
+        onProgress
+      );
     }
-    if (!response.body) throw new Error('当前环境不支持流式导入进度读取');
-
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder('utf-8');
-    let buffer = '';
-    let donePayload: SessionWorkspacePayload | undefined;
-
-    const consume = (rawFrame: string) => {
-      const lines = rawFrame
-        .split('\n')
-        .filter((l) => l.startsWith('data:'))
-        .map((l) => l.slice(5).trimStart());
-      if (lines.length === 0) return;
-      const parsed = JSON.parse(lines.join('\n')) as SseServerFrame<SessionWorkspacePayload>;
-      if (parsed.type === 'error') {
-        throw new Error(parsed.error?.message || '音频导入处理失败');
-      }
-      if (parsed.type === 'progress') {
-        onProgress?.({
-          stage: parsed.stage as AudioImportProgress['stage'],
-          downloadedBytes: parsed.downloadedBytes,
-          totalBytes: parsed.totalBytes,
-          percent: parsed.percent,
-        });
-      } else if (parsed.type === 'opencode-required') {
-        onOpenCodeRequired?.();
-      } else if (parsed.type === 'done') {
-        donePayload = parsed.data;
-      }
-    };
-
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
-        let idx = buffer.indexOf('\n\n');
-        while (idx !== -1) {
-          consume(buffer.slice(0, idx));
-          buffer = buffer.slice(idx + 2);
-          idx = buffer.indexOf('\n\n');
-        }
-      }
-      buffer += decoder.decode();
-      if (buffer.trim()) consume(buffer.replace(/\r\n/g, '\n'));
-    } finally {
-      reader.releaseLock();
-    }
-
-    if (!donePayload) throw new Error('音频导入连接提前中断');
-    return donePayload;
+    const response = await fetch(`${API_BASE_URL}/sessions/import-audio-path`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+      },
+      body: JSON.stringify({
+        filePath: options.filePath,
+        title: options.title?.trim() || undefined,
+        folderId: options.folderId || undefined,
+      }),
+    });
+    return consumeAudioImportSse(response, onProgress, onOpenCodeRequired);
   },
 
   patchUtterance(

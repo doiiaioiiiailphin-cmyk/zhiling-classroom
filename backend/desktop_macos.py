@@ -1241,3 +1241,41 @@ def show_macos_topmost_alert(
     except Exception as exc:
         logger.warning("Failed to show macOS topmost alert panel: %s", exc)
         return False
+
+
+def pick_macos_media_file(win_obj) -> dict[str, object] | None:
+    """打开 macOS 原生文件选择器并返回本地音视频路径。"""
+    if win_obj is None:
+        return None
+    try:
+        import webview  # type: ignore
+
+        open_dialog = getattr(webview, "FileDialog", None)
+        dialog_type = open_dialog.OPEN if open_dialog is not None else getattr(webview, "OPEN_DIALOG", 10)
+        file_types = (
+            "音视频文件 (*.wav;*.mp3;*.m4a;*.aac;*.ogg;*.opus;*.flac;*.webm;*.mp4;*.mkv;*.mov;*.avi;*.wma)",
+            "所有文件 (*.*)",
+        )
+        selected = win_obj.create_file_dialog(  # type: ignore[attr-defined]
+            dialog_type,
+            allow_multiple=False,
+            file_types=file_types,
+        )
+        target: str | None = None
+        if isinstance(selected, str) and selected.strip():
+            target = selected
+        elif isinstance(selected, (list, tuple)) and selected:
+            target = str(selected[0])
+        if not target:
+            return {"cancelled": True}
+        p = Path(target)
+        if p.is_file():
+            return {
+                "path": str(p),
+                "name": p.name,
+                "size": int(p.stat().st_size),
+            }
+        return {"cancelled": True}
+    except Exception as exc:
+        logger.warning("Failed to open macOS media picker: %s", exc)
+        return None

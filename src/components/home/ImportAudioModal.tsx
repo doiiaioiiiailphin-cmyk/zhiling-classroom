@@ -2,7 +2,14 @@ import React, { useRef, useState } from 'react';
 import { FileAudio, Loader2, Upload } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
 import type { AudioImportProgress } from '../../types/domain';
+import { getDesktopBridge } from '../../utils/desktopBridge';
 import { Modal } from '../ui/Modal';
+
+interface SelectedLocalMedia {
+  path: string;
+  name: string;
+  size: number;
+}
 
 function describeStage(stage?: AudioImportProgress['stage']): string {
   switch (stage) {
@@ -22,29 +29,72 @@ export const ImportAudioModal: React.FC = () => {
   const setImportAudioModalOpen = useAppStore((s) => s.setImportAudioModalOpen);
   const audioImportState = useAppStore((s) => s.audioImportState);
   const startBackgroundAudioImport = useAppStore((s) => s.startBackgroundAudioImport);
+  const startBackgroundAudioPathImport = useAppStore((s) => s.startBackgroundAudioPathImport);
 
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [selectedLocalFile, setSelectedLocalFile] = useState<SelectedLocalMedia | null>(null);
   const [titleDraft, setTitleDraft] = useState('');
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   const importing = audioImportState.running;
   const progress = audioImportState.progress;
+  const activeSelection = selectedLocalFile ?? selectedFile;
 
   const handlePickFile = (file: File | undefined | null) => {
     if (!file) return;
+    setSelectedLocalFile(null);
     setSelectedFile(file);
     if (!titleDraft.trim()) {
       setTitleDraft(file.name.replace(/\.[^.]+$/, ''));
     }
   };
 
+  const handleOpenPicker = async () => {
+    if (importing) return;
+    const bridge = getDesktopBridge();
+    if (bridge?.pick_local_media_file) {
+      try {
+        const picked = await bridge.pick_local_media_file();
+        if (picked) {
+          if (picked.cancelled) return;
+          if (picked.path && picked.name) {
+            setSelectedFile(null);
+            setSelectedLocalFile({
+              path: picked.path,
+              name: picked.name,
+              size: Number(picked.size ?? 0),
+            });
+            if (!titleDraft.trim()) {
+              setTitleDraft(picked.name.replace(/\.[^.]+$/, ''));
+            }
+            return;
+          }
+        }
+      } catch {
+        // 原生选择器异常时回退到标准浏览器文件选择
+      }
+    }
+    inputRef.current?.click();
+  };
+
   const handleStartImport = async () => {
-    if (!selectedFile || importing) return;
-    const fileToImport = selectedFile;
-    const finalTitle = titleDraft.trim() || selectedFile.name.replace(/\.[^.]+$/, '');
-    setSelectedFile(null);
-    setTitleDraft('');
-    await startBackgroundAudioImport(fileToImport, finalTitle);
+    if (!activeSelection || importing) return;
+    const finalTitle =
+      titleDraft.trim() || activeSelection.name.replace(/\.[^.]+$/, '');
+    if (selectedLocalFile) {
+      const localToImport = selectedLocalFile;
+      setSelectedLocalFile(null);
+      setSelectedFile(null);
+      setTitleDraft('');
+      await startBackgroundAudioPathImport(localToImport, finalTitle);
+      return;
+    }
+    if (selectedFile) {
+      const fileToImport = selectedFile;
+      setSelectedFile(null);
+      setTitleDraft('');
+      await startBackgroundAudioImport(fileToImport, finalTitle);
+    }
   };
 
   return (
@@ -61,19 +111,20 @@ export const ImportAudioModal: React.FC = () => {
           type="file"
           accept=".wav,.mp3,.m4a,.aac,.ogg,.flac,.webm,.mp4,.mkv,audio/*,video/*"
           className="hidden"
-          onChange={(e) => handlePickFile(e.target.files?.[0])}
+          onChange={(e) => {
+            handlePickFile(e.target.files?.[0]);
+            e.currentTarget.value = '';
+          }}
         />
 
         <div
           role="button"
           tabIndex={0}
-          onClick={() => {
-            if (!importing) inputRef.current?.click();
-          }}
+          onClick={() => void handleOpenPicker()}
           onKeyDown={(e) => {
             if ((e.key === 'Enter' || e.key === ' ') && !importing) {
               e.preventDefault();
-              inputRef.current?.click();
+              void handleOpenPicker();
             }
           }}
           onDragOver={(e) => e.preventDefault()}
@@ -86,7 +137,7 @@ export const ImportAudioModal: React.FC = () => {
           className="rounded-2xl border-2 border-dashed border-[#BEDAFF] bg-[#F8FAFF] hover:bg-[#EBF2FF]/60 p-6 text-center space-y-2.5 transition-colors cursor-pointer"
         >
           <div className="w-11 h-11 rounded-xl bg-[#1456F0] text-white flex items-center justify-center mx-auto">
-            {selectedFile || importing ? (
+            {activeSelection || importing ? (
               <FileAudio className="w-5 h-5" />
             ) : (
               <Upload className="w-5 h-5" />
@@ -101,13 +152,13 @@ export const ImportAudioModal: React.FC = () => {
                 可点击「后台处理」继续其他操作，完成后将在右下角提醒
               </p>
             </div>
-          ) : selectedFile ? (
+          ) : activeSelection ? (
             <div className="space-y-1">
               <p className="text-[15px] font-semibold text-[#1F2329] break-all">
-                {selectedFile.name}
+                {activeSelection.name}
               </p>
               <p className="text-[14px] text-[#646A73] tabular-nums">
-                大小：{(selectedFile.size / (1024 * 1024)).toFixed(2)} MB（点击可重新选择文件）
+                大小：{(activeSelection.size / (1024 * 1024)).toFixed(2)} MB（点击可重新选择文件）
               </p>
             </div>
           ) : (
@@ -116,7 +167,7 @@ export const ImportAudioModal: React.FC = () => {
                 点击选择或将录播音视频拖入此处
               </p>
               <p className="text-[14px] text-[#646A73]">
-                支持 WAV / MP3 / M4A / MP4 / WebM / OGG 等课堂录音与网课回放
+                支持 WAV / MP3 / M4A / MP4 / WebM / OGG 等大体积课堂录音与网课回放
               </p>
             </div>
           )}
@@ -167,7 +218,7 @@ export const ImportAudioModal: React.FC = () => {
           </button>
           <button
             type="button"
-            disabled={!selectedFile || importing}
+            disabled={!activeSelection || importing}
             onClick={() => void handleStartImport()}
             className="min-h-10 py-2 px-5 w-full sm:w-auto rounded-lg bg-[#1456F0] hover:bg-[#3370FF] disabled:opacity-50 text-white text-[14px] font-medium inline-flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer"
           >

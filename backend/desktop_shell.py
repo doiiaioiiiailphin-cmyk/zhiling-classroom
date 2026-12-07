@@ -53,6 +53,17 @@ if sys.platform == "win32":
     os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = _wv2_args
 
 
+_FATAL_WEBVIEW_PROCESS_FAILED_KINDS = frozenset({
+    "BrowserProcessExited",
+    "RenderProcessExited",
+})
+
+
+def should_reload_on_webview_process_failed(kind: str) -> bool:
+    """仅在核心浏览器/主渲染进程真正退出时才重载页面；GPU/工具/子帧等可自愈异常绝不打断页面与长连接。"""
+    return str(kind or "").strip() in _FATAL_WEBVIEW_PROCESS_FAILED_KINDS
+
+
 def _configure_tls_ca_bundle() -> None:
     """在 macOS / 打包版 Python 环境下清理失效环境变量并绑定存在的 certifi 根证书。"""
     if not getattr(sys, "frozen", False):
@@ -1388,6 +1399,12 @@ def main() -> None:
                         def _on_process_failed(_sender, args) -> None:
                             kind = str(getattr(args, "ProcessFailedKind", "unknown"))
                             reason = str(getattr(args, "Reason", ""))
+                            if not should_reload_on_webview_process_failed(kind):
+                                print(
+                                    f"[WebView2] ProcessFailed kind={kind} reason={reason}; non-fatal, letting WebView2 recover without reload",
+                                    flush=True,
+                                )
+                                return
                             print(
                                 f"[WebView2] ProcessFailed kind={kind} reason={reason}; auto-reloading",
                                 flush=True,
@@ -2039,6 +2056,55 @@ def main() -> None:
                 return str(out_path)
             except Exception as exc:
                 print(f"[save_exported_media_job] error: {exc}", flush=True)
+                return None
+
+        def pick_local_media_file(self) -> dict[str, object] | None:
+            """打开原生文件选择器并返回本地音视频路径（桌面端零拷贝直读，避免经浏览器内存/HTTP 传输大文件）。"""
+            main_win = windows.get("main")
+            if main_win is None:
+                return None
+            if sys.platform == "darwin":
+                from desktop_macos import pick_macos_media_file
+
+                return pick_macos_media_file(main_win)
+            native = getattr(main_win, "native", None)
+            if native is None:
+                return None
+            try:
+                from System import Action  # type: ignore
+                import System.Windows.Forms as WinForms  # type: ignore
+
+                result_holder: dict[str, dict[str, object] | None] = {"value": None}
+
+                def _open() -> None:
+                    dialog = WinForms.OpenFileDialog()
+                    dialog.Title = "选择本地音视频文件"
+                    dialog.Multiselect = False
+                    dialog.RestoreDirectory = True
+                    dialog.Filter = (
+                        "音视频文件 (*.wav;*.mp3;*.m4a;*.aac;*.ogg;*.opus;*.flac;*.webm;*.mp4;*.mkv;*.mov;*.avi;*.wma)"
+                        "|*.wav;*.mp3;*.m4a;*.aac;*.ogg;*.opus;*.flac;*.webm;*.mp4;*.mkv;*.mov;*.avi;*.wma"
+                        "|所有文件 (*.*)|*.*"
+                    )
+                    res = dialog.ShowDialog(native)
+                    if res == WinForms.DialogResult.OK and str(getattr(dialog, "FileName", "") or "").strip():
+                        p = Path(str(dialog.FileName))
+                        if p.is_file():
+                            result_holder["value"] = {
+                                "path": str(p),
+                                "name": p.name,
+                                "size": int(p.stat().st_size),
+                            }
+                            return
+                    result_holder["value"] = {"cancelled": True}
+
+                if native.InvokeRequired:
+                    native.Invoke(Action(_open))
+                else:
+                    _open()
+                return result_holder["value"]
+            except Exception as exc:
+                print(f"[pick_local_media_file] error: {exc}", flush=True)
                 return None
 
         def quit_for_update(self) -> bool:

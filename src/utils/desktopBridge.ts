@@ -94,6 +94,13 @@ export interface MaximizeTransitionPlan {
   maximized: boolean;
 }
 
+export interface LocalPickedMediaFile {
+  path?: string;
+  name?: string;
+  size?: number;
+  cancelled?: boolean;
+}
+
 export interface DesktopBridgeApi {
   focus_main_window?: () => Promise<void>;
   minimize_window?: () => Promise<void>;
@@ -121,6 +128,7 @@ export interface DesktopBridgeApi {
   ) => Promise<boolean>;
   save_exported_file?: (filename: string, contentBase64: string) => Promise<string | null>;
   save_exported_media_job?: (filename: string, jobId: string) => Promise<string | null>;
+  pick_local_media_file?: () => Promise<LocalPickedMediaFile | null>;
   quit_for_update?: () => Promise<boolean>;
   open_path_in_explorer?: (path: string) => Promise<boolean>;
 }

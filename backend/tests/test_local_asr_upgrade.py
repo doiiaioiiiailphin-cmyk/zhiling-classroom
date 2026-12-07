@@ -539,6 +539,113 @@ class LocalAsrUpgradeTests(unittest.TestCase):
         self.assertTrue(all(sz == 512 for sz in fake_vad.window_sizes), fake_vad.window_sizes)
         self.assertEqual([i.text for i in items if i.final], ["实时切分句子"])
 
+    def test_import_audio_path_zero_copy_and_validation(self):
+        import io as _io
+        import json
+        import wave as _wave
+        from collections import deque as _deque
+        from fastapi.testclient import TestClient
+
+        from backend.app.main import create_app
+        from backend.app.services.audio import MAX_IMPORT_MEDIA_BYTES
+
+        self.assertEqual(MAX_IMPORT_MEDIA_BYTES, 4 * 1024 * 1024 * 1024)
+
+        class FakeVad:
+            def __init__(self):
+                self.window_sizes: list[int] = []
+                self.windows_seen = 0
+                self._ready = _deque()
+
+            def accept_waveform(self, samples):
+                self.window_sizes.append(len(samples))
+                self.windows_seen += 1
+                if self.windows_seen % 16 == 0:
+                    start_sample = (self.windows_seen - 16) * 512
+                    seg_samples = [0.1] * (16 * 512)
+                    self._ready.append(types.SimpleNamespace(samples=seg_samples, start=start_sample))
+
+            def flush(self):
+                pass
+
+            def empty(self):
+                return len(self._ready) == 0
+
+            @property
+            def front(self):
+                return self._ready[0]
+
+            def pop(self):
+                self._ready.popleft()
+
+        app = create_app(self.root / "path_import", enable_os_hotkeys=False)
+        with TestClient(app, base_url="http://localhost") as client:
+            runtime: BuiltinAsrRuntime = app.state.builtin_asr
+            model_dir = runtime.get_model_dir("sense-voice-small-int8")
+            model_dir.mkdir(parents=True, exist_ok=True)
+            (model_dir / "model.int8.onnx").write_bytes(b"onnx")
+            (model_dir / "tokens.txt").write_text("<blk> 0\n", encoding="utf-8")
+            (model_dir / ".ready").write_text("ok", encoding="utf-8")
+
+            total_samples = 30 * 16 * 512
+            pcm_bytes = b"\x00\x02" * total_samples
+            local_wav = self.root / "disk_lecture.wav"
+            with _wave.open(str(local_wav), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(16000)
+                wf.writeframes(pcm_bytes)
+
+            # 1. 不存在路径与非法扩展名拦截
+            missing_resp = client.post(
+                "/api/v1/sessions/import-audio-path",
+                json={"filePath": str(self.root / "not_exist.wav")},
+            )
+            self.assertEqual(missing_resp.status_code, 400)
+
+            bad_txt = self.root / "notes.txt"
+            bad_txt.write_text("hello", encoding="utf-8")
+            bad_ext_resp = client.post(
+                "/api/v1/sessions/import-audio-path",
+                json={"filePath": str(bad_txt)},
+            )
+            self.assertEqual(bad_ext_resp.status_code, 400)
+
+            # 2. 本地路径零拷贝导入成功且保留原文件
+            vad_stream = FakeVad()
+            decode_idx = 0
+
+            def fake_decode_floats(floats, language="auto", *, model_id=None, hotwords=()):
+                nonlocal decode_idx
+                _ = (floats, language, model_id, hotwords)
+                decode_idx += 1
+                return f"直读第{decode_idx}句"
+
+            with (
+                patch.object(runtime, "create_vad", return_value=vad_stream),
+                patch.object(runtime, "get_recognizer", return_value=object()),
+                patch.object(runtime, "decode_floats", side_effect=fake_decode_floats),
+            ):
+                resp = client.post(
+                    "/api/v1/sessions/import-audio-path",
+                    json={"filePath": str(local_wav), "title": "本地直读课堂"},
+                )
+            self.assertEqual(resp.status_code, 200)
+            self.assertTrue(local_wav.is_file())
+            self.assertTrue(vad_stream.window_sizes and all(sz == 512 for sz in vad_stream.window_sizes))
+            frames = [
+                json.loads(line[5:].strip())
+                for line in resp.text.splitlines()
+                if line.startswith("data:")
+            ]
+            self.assertEqual(frames[-1]["type"], "done")
+            ws = frames[-1]["data"]
+            self.assertEqual(ws["session"]["title"], "本地直读课堂")
+            utterances = [u for seg in ws["segments"] for u in seg["utterances"]]
+            self.assertEqual(len(utterances), 30)
+            self.assertEqual(utterances[0]["rawText"], "直读第1句")
+            self.assertEqual(utterances[-1]["rawText"], "直读第30句")
+
 
 if __name__ == "__main__":
     unittest.main()

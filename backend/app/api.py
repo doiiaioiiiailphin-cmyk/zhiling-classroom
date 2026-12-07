@@ -1,23 +1,28 @@
 from collections.abc import AsyncIterator
+import asyncio
 import json
 import logging
 from pathlib import Path
+import re
 import sys
+import tempfile
 from typing import Annotated, Literal
 from urllib.parse import quote
 
 from fastapi import APIRouter, Body, Depends, Query, Request, Response, WebSocket
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import StrictBool
+from starlette.requests import ClientDisconnect
 
 from .errors import AppError
 from .providers.asr import list_asr_models
 from .providers.llm import llm_adapter
 from .repository import Repository
+from .services.audio import ALLOWED_IMPORT_MEDIA_EXTENSIONS, MAX_IMPORT_MEDIA_BYTES
 from .services.builtin_asr import DEFAULT_MODEL_ID, resolve_local_model_id
 from .schemas import (
     ASRModelsRequest, Aec3AddonStatus, AppSettings, AudioExportRequest, BookmarkNowRequest, CaptureScreenRequest, ChatMessage, ChatRequest,
-    Data, FlashcardItem, FolderCreate, FolderItem, FolderRename, LLMModelsRequest,
+    Data, FlashcardItem, FolderCreate, FolderItem, FolderRename, ImportAudioPathRequest, LLMModelsRequest,
     LocalAsrCatalogStatus, LocalAsrDownloadRequest, LocalAsrDriveInfo, MediaExportUploadInit,
     NativeAudioDevices, QaSandboxRuntimeStatus, SearchHitItem, SegmentExplanation, SessionAttachmentItem,
     SessionCard, SessionCreate, SessionExportRequest, SessionPatch, SpeakerRename, StickyNoteBatchOpenPatch,
@@ -241,21 +246,93 @@ async def retranscribe_gap(sessionId: str, request: Request) -> Data[dict]:
     return Data(data=await request.app.state.streams.retranscribe_gap(sessionId))
 
 
-@router.post("/sessions/import-audio")
+@router.post("/sessions/import-audio", response_model=None)
 async def import_audio(
     request: Request,
     fileName: str = "recording.wav",
     title: str | None = None,
     folderId: str | None = None,
-) -> StreamingResponse:
-    raw = await request.body()
-    if len(raw) > 260 * 1024 * 1024:
-        raise AppError(400, "AUDIO_FILE_TOO_LARGE", "单次导入音频文件不能超过 260 MB")
+) -> Response:
+    raw_ext = Path(fileName).suffix.lower() if fileName else ""
+    safe_ext = raw_ext if re.fullmatch(r"\.[a-z0-9]{1,8}", raw_ext) else ".bin"
+    tmp_path: Path | None = None
+    fh = None
+    total_bytes = 0
+    handoff_done = False
+
+    def _open_temp():
+        f = tempfile.NamedTemporaryFile(delete=False, suffix=safe_ext)
+        return f, Path(f.name)
+
+    try:
+        fh, tmp_path = await asyncio.to_thread(_open_temp)
+        write_buf = bytearray()
+        flush_threshold = 262_144
+
+        try:
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                total_bytes += len(chunk)
+                if total_bytes > MAX_IMPORT_MEDIA_BYTES:
+                    raise AppError(413, "AUDIO_FILE_TOO_LARGE", "单次导入音视频文件不能超过 4 GB")
+                write_buf.extend(chunk)
+                if len(write_buf) >= flush_threshold:
+                    payload = bytes(write_buf)
+                    write_buf.clear()
+                    await asyncio.to_thread(fh.write, payload)
+        except ClientDisconnect:
+            logger.info("Audio import upload cancelled by client (%s, %d bytes received)", fileName, total_bytes)
+            return Response(status_code=499)
+
+        if write_buf:
+            payload = bytes(write_buf)
+            write_buf.clear()
+            await asyncio.to_thread(fh.write, payload)
+        await asyncio.to_thread(fh.close)
+        fh = None
+
+        if total_bytes <= 0:
+            raise AppError(400, "INVALID_AUDIO_FILE", "导入的音频文件为空")
+
+        events = await request.app.state.streams.import_audio_stream(
+            folder_id=folderId or None,
+            title=title or None,
+            file_name=fileName,
+            media_path=tmp_path,
+            cleanup_media_path=True,
+        )
+        handoff_done = True
+        return StreamingResponse(sse_encode(events), media_type="text/event-stream", headers=SSE_HEADERS)
+    finally:
+        if fh is not None:
+            try:
+                await asyncio.to_thread(fh.close)
+            except Exception:
+                pass
+        if not handoff_done and tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
+@router.post("/sessions/import-audio-path")
+async def import_audio_path(body: ImportAudioPathRequest, request: Request) -> StreamingResponse:
+    p = Path(body.file_path).expanduser()
+    if not p.is_file():
+        raise AppError(400, "INVALID_AUDIO_FILE", "所选本地音视频文件不存在或无法读取")
+    ext = p.suffix.lower()
+    if ext not in ALLOWED_IMPORT_MEDIA_EXTENSIONS:
+        raise AppError(400, "UNSUPPORTED_AUDIO_FORMAT", "不支持的音视频文件格式，请选择常见音频或视频文件")
+    file_size = p.stat().st_size
+    if file_size <= 0:
+        raise AppError(400, "INVALID_AUDIO_FILE", "导入的音频文件为空")
+    if file_size > MAX_IMPORT_MEDIA_BYTES:
+        raise AppError(413, "AUDIO_FILE_TOO_LARGE", "单次导入音视频文件不能超过 4 GB")
     events = await request.app.state.streams.import_audio_stream(
-        folder_id=folderId or None,
-        title=title or None,
-        file_name=fileName,
-        raw_media=raw,
+        folder_id=body.folder_id or None,
+        title=body.title or None,
+        file_name=p.name,
+        media_path=p,
+        cleanup_media_path=False,
     )
     return StreamingResponse(sse_encode(events), media_type="text/event-stream", headers=SSE_HEADERS)
 

@@ -41,6 +41,7 @@ import type {
   SessionAttachmentItem,
   SessionExportRequest,
   SessionStudyNote,
+  SessionWorkspacePayload,
   SpeakerProfile,
   StickyNoteCreateInput,
   StickyNoteItem,
@@ -362,6 +363,10 @@ interface AppStoreState {
   startStudyNoteGeneration: (sessionId: string) => Promise<void>;
   startFlashcardsGeneration: (sessionId: string) => Promise<void>;
   startBackgroundAudioImport: (file: File, title: string) => Promise<void>;
+  startBackgroundAudioPathImport: (
+    localFile: { path: string; name: string; size: number },
+    title: string
+  ) => Promise<void>;
 
   ensureBuiltinAsrReady: () => Promise<boolean>;
   confirmAddonDownload: (targetBaseDir?: string) => Promise<void>;
@@ -604,6 +609,143 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         return '正在执行顺句清洗、知识分段与重点词标注...';
       default:
         return '准备处理音视频文件...';
+    }
+  };
+
+  const runBackgroundAudioImportTask = async (
+    fileName: string,
+    finalTitle: string,
+    totalBytes: number,
+    execute: (onProgress: (p: AudioImportProgress) => void) => Promise<SessionWorkspacePayload>
+  ): Promise<void> => {
+    set({
+      audioImportState: {
+        running: true,
+        fileName,
+        title: finalTitle,
+        progress: {
+          stage: 'decoding',
+          downloadedBytes: 0,
+          totalBytes,
+          percent: 5,
+        },
+      },
+    });
+    upsertBackgroundTask({
+      id: 'audio-import',
+      kind: 'audio-import',
+      title: `导入音视频 · ${finalTitle}`,
+      detail: describeImportStage('decoding'),
+      status: 'running',
+      percent: 5,
+    });
+
+    try {
+      if (!(await get().ensureBuiltinAsrReady())) {
+        set({
+          audioImportState: {
+            running: false,
+            fileName: '',
+            title: '',
+            progress: null,
+          },
+        });
+        removeBackgroundTask('audio-import');
+        return;
+      }
+
+      const payload = await execute((p) => {
+        set((state) => ({
+          audioImportState: {
+            ...state.audioImportState,
+            progress: p,
+          },
+        }));
+        upsertBackgroundTask({
+          id: 'audio-import',
+          kind: 'audio-import',
+          title: `导入音视频 · ${finalTitle}`,
+          detail: describeImportStage(p.stage),
+          status: 'running',
+          percent: p.percent,
+        });
+      });
+
+      const wasModalOpen = get().importAudioModalOpen;
+      set({
+        audioImportState: {
+          running: false,
+          fileName: '',
+          title: '',
+          progress: null,
+        },
+      });
+
+      if (wasModalOpen) {
+        classroomSocket.connect(payload.session.id, handleServerEvent);
+        set((state) => ({
+          importAudioModalOpen: false,
+          sessions: [
+            payload.session,
+            ...state.sessions.filter((s) => s.id !== payload.session.id),
+          ],
+          activeSession: payload.session,
+          speakers: payload.speakers,
+          segments: payload.segments,
+          messages: payload.messages,
+          studyNote: payload.studyNote ?? null,
+          flashcards: payload.flashcards ?? [],
+          attachments: payload.attachments ?? [],
+          stickyNotes: payload.stickyNotes ?? [],
+          stickyNoteJumpRequest: null,
+          hasAudio: Boolean(payload.hasAudio),
+          audioDurationMs: payload.audioDurationMs ?? 0,
+          livePartialUtterance: null,
+          transcriptFocusRequest: null,
+          chatDraftPrefill: null,
+          activeView: 'classroom',
+        }));
+        removeBackgroundTask('audio-import');
+        showNotice('info', `已导入音频并完成「${payload.session.title}」转写分段`);
+      } else {
+        set((state) => ({
+          sessions: [
+            payload.session,
+            ...state.sessions.filter((s) => s.id !== payload.session.id),
+          ],
+        }));
+        upsertBackgroundTask({
+          id: 'audio-import',
+          kind: 'audio-import',
+          title: `导入音视频 · ${payload.session.title}`,
+          detail: '转写分段已完成，点击进入课堂',
+          status: 'completed',
+          percent: 100,
+          sessionId: payload.session.id,
+        });
+        showNotice(
+          'info',
+          `「${payload.session.title}」已在后台导入完成，点击右下角任务可进入课堂`
+        );
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '导入音视频文件失败';
+      set({
+        audioImportState: {
+          running: false,
+          fileName: '',
+          title: '',
+          progress: null,
+        },
+      });
+      upsertBackgroundTask({
+        id: 'audio-import',
+        kind: 'audio-import',
+        title: `导入音视频 · ${finalTitle}`,
+        detail: msg,
+        status: 'error',
+      });
+      showNotice('error', msg);
     }
   };
 
@@ -3081,171 +3223,81 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     startBackgroundAudioImport: async (file, rawTitle) => {
       if (get().audioImportState.running) return;
       const finalTitle = rawTitle.trim() || file.name.replace(/\.[^.]+$/, '') || '导入课堂';
-      set({
-        audioImportState: {
-          running: true,
-          fileName: file.name,
-          title: finalTitle,
-          progress: {
-            stage: 'decoding',
-            downloadedBytes: 0,
-            totalBytes: file.size,
-            percent: 5,
-          },
-        },
-      });
-      upsertBackgroundTask({
-        id: 'audio-import',
-        kind: 'audio-import',
-        title: `导入音视频 · ${finalTitle}`,
-        detail: describeImportStage('decoding'),
-        status: 'running',
-        percent: 5,
-      });
-
-      try {
-        if (!(await get().ensureBuiltinAsrReady())) {
-          set({
-            audioImportState: {
-              running: false,
-              fileName: '',
-              title: '',
-              progress: null,
-            },
+      await runBackgroundAudioImportTask(
+        file.name,
+        finalTitle,
+        file.size,
+        async (onProgress) => {
+          upsertBackgroundTask({
+            id: 'audio-import',
+            kind: 'audio-import',
+            title: `导入音视频 · ${finalTitle}`,
+            detail: '正在准备本地音轨...',
+            status: 'running',
+            percent: 4,
           });
-          removeBackgroundTask('audio-import');
-          return;
-        }
-
-        upsertBackgroundTask({
-          id: 'audio-import',
-          kind: 'audio-import',
-          title: `导入音视频 · ${finalTitle}`,
-          detail: '正在准备本地音轨...',
-          status: 'running',
-          percent: 4,
-        });
-        const prepared = await transcodeTo16kWavInBrowser(file);
-        set((state) => ({
-          audioImportState: {
-            ...state.audioImportState,
-            progress: {
-              stage: 'decoding',
-              downloadedBytes: 0,
-              totalBytes: prepared.blob.size,
-              percent: 7,
-            },
-          },
-        }));
-        upsertBackgroundTask({
-          id: 'audio-import',
-          kind: 'audio-import',
-          title: `导入音视频 · ${finalTitle}`,
-          detail: '正在上传音视频至本地服务...',
-          status: 'running',
-          percent: 7,
-        });
-        const payload = await api.streamImportAudio(
-          prepared.blob,
-          {
-            fileName: prepared.name,
-            title: finalTitle,
-            folderId: get().currentFolderId,
-          },
-          (p) => {
-            set((state) => ({
-              audioImportState: {
-                ...state.audioImportState,
-                progress: p,
+          const prepared = await transcodeTo16kWavInBrowser(file);
+          set((state) => ({
+            audioImportState: {
+              ...state.audioImportState,
+              progress: {
+                stage: 'decoding',
+                downloadedBytes: 0,
+                totalBytes: prepared.blob.size,
+                percent: 7,
               },
-            }));
-            upsertBackgroundTask({
-              id: 'audio-import',
-              kind: 'audio-import',
-              title: `导入音视频 · ${finalTitle}`,
-              detail: describeImportStage(p.stage),
-              status: 'running',
-              percent: p.percent,
-            });
-          }
-        );
-
-        const wasModalOpen = get().importAudioModalOpen;
-        set({
-          audioImportState: {
-            running: false,
-            fileName: '',
-            title: '',
-            progress: null,
-          },
-        });
-
-        if (wasModalOpen) {
-          classroomSocket.connect(payload.session.id, handleServerEvent);
-          set((state) => ({
-            importAudioModalOpen: false,
-            sessions: [
-              payload.session,
-              ...state.sessions.filter((s) => s.id !== payload.session.id),
-            ],
-            activeSession: payload.session,
-            speakers: payload.speakers,
-            segments: payload.segments,
-            messages: payload.messages,
-            studyNote: payload.studyNote ?? null,
-            flashcards: payload.flashcards ?? [],
-            attachments: payload.attachments ?? [],
-            stickyNotes: payload.stickyNotes ?? [],
-            stickyNoteJumpRequest: null,
-            hasAudio: Boolean(payload.hasAudio),
-            audioDurationMs: payload.audioDurationMs ?? 0,
-            livePartialUtterance: null,
-            transcriptFocusRequest: null,
-            chatDraftPrefill: null,
-            activeView: 'classroom',
-          }));
-          removeBackgroundTask('audio-import');
-          showNotice('info', `已导入音频并完成「${payload.session.title}」转写分段`);
-        } else {
-          set((state) => ({
-            sessions: [
-              payload.session,
-              ...state.sessions.filter((s) => s.id !== payload.session.id),
-            ],
+            },
           }));
           upsertBackgroundTask({
             id: 'audio-import',
             kind: 'audio-import',
-            title: `导入音视频 · ${payload.session.title}`,
-            detail: '转写分段已完成，点击进入课堂',
-            status: 'completed',
-            percent: 100,
-            sessionId: payload.session.id,
+            title: `导入音视频 · ${finalTitle}`,
+            detail: '正在上传音视频至本地服务...',
+            status: 'running',
+            percent: 7,
           });
-          showNotice(
-            'info',
-            `「${payload.session.title}」已在后台导入完成，点击右下角任务可进入课堂`
+          return api.streamImportAudio(
+            prepared.blob,
+            {
+              fileName: prepared.name,
+              title: finalTitle,
+              folderId: get().currentFolderId,
+            },
+            onProgress
           );
         }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : '导入音视频文件失败';
-        set({
-          audioImportState: {
-            running: false,
-            fileName: '',
-            title: '',
-            progress: null,
-          },
-        });
-        upsertBackgroundTask({
-          id: 'audio-import',
-          kind: 'audio-import',
-          title: `导入音视频 · ${finalTitle}`,
-          detail: msg,
-          status: 'error',
-        });
-        showNotice('error', msg);
-      }
+      );
+    },
+
+    startBackgroundAudioPathImport: async (localFile, rawTitle) => {
+      if (get().audioImportState.running) return;
+      const finalTitle =
+        rawTitle.trim() || localFile.name.replace(/\.[^.]+$/, '') || '导入课堂';
+      await runBackgroundAudioImportTask(
+        localFile.name,
+        finalTitle,
+        localFile.size,
+        async (onProgress) => {
+          upsertBackgroundTask({
+            id: 'audio-import',
+            kind: 'audio-import',
+            title: `导入音视频 · ${finalTitle}`,
+            detail: '正在直接读取本地音视频文件...',
+            status: 'running',
+            percent: 6,
+          });
+          return api.streamImportAudioPath(
+            {
+              filePath: localFile.path,
+              fileName: localFile.name,
+              sizeBytes: localFile.size,
+              title: finalTitle,
+              folderId: get().currentFolderId,
+            },
+            onProgress
+          );
+        }
+      );
     },
 
     importAudioSession: async (file, options, onProgress) => {

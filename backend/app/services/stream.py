@@ -4,6 +4,8 @@ from collections import deque
 from collections.abc import AsyncIterator
 from hashlib import sha256
 from pathlib import Path
+import re
+import tempfile
 from typing import Annotated
 from uuid import uuid4
 
@@ -15,14 +17,17 @@ from pydantic import Field, TypeAdapter, ValidationError
 from ..errors import AppError
 from ..providers.asr import build_adapter, recognition_options
 from ..providers.asr.base import BYTES_PER_MS, Transcript, pcm_has_speech
-from ..providers.asr.builtin_shell import segment_pcm_for_batch
+from ..providers.asr.builtin_shell import segment_pcm_for_batch, segment_wav_archive_for_batch
 from ..repository import Locks, Repository
 from ..schemas import (
     ASRProvider, AppSettings, ChannelActivityCommand, PartialEvent, RecordingControl, RecordingStart,
     SessionPatch, StreamFormat,
 )
 from ..settings import SettingsStore
-from .audio import AudioArchive, AudioStorage, WebmDecoder, decode_media_to_pcm16k
+from .audio import (
+    AudioArchive, AudioStorage, WAV_HEADER, WebmDecoder,
+    decode_media_file_to_archive,
+)
 from .builtin_asr import BuiltinAsrRuntime, DEFAULT_MODEL_ID, pcm16le_to_floats, resolve_local_model_id
 from .classroom_ai import ClassroomAI, TranscriptPipeline
 
@@ -113,16 +118,11 @@ class ClassroomStreams:
         finally:
             lease.release()
 
-    async def _run_batch_pcm_builtin_asr(
+    async def _prepare_builtin_batch_runtime(
         self,
-        *,
-        session_id: str,
-        pcm: bytes,
-        offset_ms: int,
         settings: AppSettings,
         hotwords: list[str],
-        on_chunk_progress=None,
-    ) -> list[str]:
+    ):
         config = self.active_asr(settings)
         options = recognition_options(settings, hotwords)
         model_id = resolve_local_model_id(config.provider_id, config.selected_model_id)
@@ -147,6 +147,101 @@ class ClassroomStreams:
             except Exception as exc:
                 logger.warning("Failed initializing local speaker tracker for batch import: %s", exc)
 
+        return runtime, options, model_id, hotwords_tuple, speaker_tracker, supports_diarization
+
+    async def _decode_and_save_batch_segment(
+        self,
+        *,
+        runtime,
+        options,
+        model_id: str,
+        hotwords_tuple: tuple[str, ...],
+        speaker_tracker,
+        supports_diarization: bool,
+        run_id: str,
+        session_id: str,
+        pcm_payload: bytes | None,
+        float_payload,
+        seg_start_ms: int,
+        seg_end_ms: int,
+        offset_ms: int,
+        end_cap: int,
+        last_final_ms: int,
+    ) -> tuple[str | None, int]:
+        try:
+            if pcm_payload is not None and float_payload is None:
+                if model_id == DEFAULT_MODEL_ID and not hotwords_tuple:
+                    text = await asyncio.to_thread(
+                        runtime.decode_pcm, pcm_payload, options.language
+                    )
+                else:
+                    text = await asyncio.to_thread(
+                        runtime.decode_pcm,
+                        pcm_payload,
+                        options.language,
+                        model_id=model_id,
+                        hotwords=hotwords_tuple,
+                    )
+            else:
+                text = await asyncio.to_thread(
+                    runtime.decode_floats,
+                    float_payload,
+                    options.language,
+                    model_id=model_id,
+                    hotwords=hotwords_tuple,
+                )
+        except Exception as exc:
+            logger.warning("Local ASR batch decode error (%s): %s", model_id, exc)
+            raise AppError(500, "ASR_LOCAL_DECODE_FAILED", "本地语音识别推理异常，请重试") from exc
+
+        clean_text = (text or "").strip()[:16_000]
+        if not clean_text:
+            return None, last_final_ms
+
+        speaker: str | None = None
+        if speaker_tracker is not None:
+            samples = (
+                float_payload
+                if float_payload is not None
+                else pcm16le_to_floats(pcm_payload or b"")
+            )
+            try:
+                speaker = await asyncio.to_thread(
+                    speaker_tracker.identify, samples, 16000
+                )
+            except Exception as exc:
+                logger.debug("Local speaker identification failed in batch import: %s", exc)
+
+        channel = "default"
+        if options.diarization and supports_diarization and speaker is not None:
+            channel = sha256(f"{run_id}:{speaker}".encode()).hexdigest()
+
+        start = min(offset_ms + seg_start_ms, end_cap)
+        end = min(end_cap, offset_ms + seg_end_ms)
+        start = max(last_final_ms, start) if end < last_final_ms else start
+        end = max(start, end)
+        next_last_final_ms = max(last_final_ms, end)
+        async with self.locks.get("transcript:" + session_id):
+            final, initial = await self.repo.save_final(session_id, channel, clean_text, start, end)
+            if initial is not None:
+                await self.publish(session_id, "segments.regrouped", {"segments": [initial.wire()]})
+            await self.publish(session_id, "utterance.final", final.wire())
+        return final.utterance.id, next_last_final_ms
+
+    async def _run_batch_pcm_builtin_asr(
+        self,
+        *,
+        session_id: str,
+        pcm: bytes,
+        offset_ms: int,
+        settings: AppSettings,
+        hotwords: list[str],
+        on_chunk_progress=None,
+    ) -> list[str]:
+        runtime, options, model_id, hotwords_tuple, speaker_tracker, supports_diarization = (
+            await self._prepare_builtin_batch_runtime(settings, hotwords)
+        )
+
         segments = await asyncio.to_thread(segment_pcm_for_batch, pcm, runtime)
         total_segments = len(segments)
         if total_segments == 0:
@@ -160,68 +255,178 @@ class ClassroomStreams:
         end_cap = offset_ms + (len(pcm) // BYTES_PER_MS)
 
         for idx, (pcm_payload, float_payload, seg_start_ms, seg_end_ms) in enumerate(segments, start=1):
-            try:
-                if pcm_payload is not None:
-                    if model_id == DEFAULT_MODEL_ID and not hotwords_tuple:
-                        text = await asyncio.to_thread(
-                            runtime.decode_pcm, pcm_payload, options.language
-                        )
-                    else:
-                        text = await asyncio.to_thread(
-                            runtime.decode_pcm,
-                            pcm_payload,
-                            options.language,
-                            model_id=model_id,
-                            hotwords=hotwords_tuple,
-                        )
-                else:
-                    text = await asyncio.to_thread(
-                        runtime.decode_floats,
-                        float_payload,
-                        options.language,
-                        model_id=model_id,
-                        hotwords=hotwords_tuple,
-                    )
-            except Exception as exc:
-                logger.warning("Local ASR batch decode error (%s): %s", model_id, exc)
-                raise AppError(500, "ASR_LOCAL_DECODE_FAILED", "本地语音识别推理异常，请重试") from exc
-
-            clean_text = (text or "").strip()[:16_000]
-            if clean_text:
-                speaker: str | None = None
-                if speaker_tracker is not None:
-                    samples = (
-                        float_payload
-                        if float_payload is not None
-                        else pcm16le_to_floats(pcm_payload or b"")
-                    )
-                    try:
-                        speaker = await asyncio.to_thread(
-                            speaker_tracker.identify, samples, 16000
-                        )
-                    except Exception as exc:
-                        logger.debug("Local speaker identification failed in batch import: %s", exc)
-
-                channel = "default"
-                if options.diarization and supports_diarization and speaker is not None:
-                    channel = sha256(f"{run_id}:{speaker}".encode()).hexdigest()
-
-                start = min(offset_ms + seg_start_ms, end_cap)
-                end = min(end_cap, offset_ms + seg_end_ms)
-                start = max(last_final_ms, start) if end < last_final_ms else start
-                end = max(start, end)
-                last_final_ms = max(last_final_ms, end)
-                async with self.locks.get("transcript:" + session_id):
-                    final, initial = await self.repo.save_final(session_id, channel, clean_text, start, end)
-                    saved_utterance_ids.append(final.utterance.id)
-                    if initial is not None:
-                        await self.publish(session_id, "segments.regrouped", {"segments": [initial.wire()]})
-                    await self.publish(session_id, "utterance.final", final.wire())
+            utt_id, last_final_ms = await self._decode_and_save_batch_segment(
+                runtime=runtime,
+                options=options,
+                model_id=model_id,
+                hotwords_tuple=hotwords_tuple,
+                speaker_tracker=speaker_tracker,
+                supports_diarization=supports_diarization,
+                run_id=run_id,
+                session_id=session_id,
+                pcm_payload=pcm_payload,
+                float_payload=float_payload,
+                seg_start_ms=seg_start_ms,
+                seg_end_ms=seg_end_ms,
+                offset_ms=offset_ms,
+                end_cap=end_cap,
+                last_final_ms=last_final_ms,
+            )
+            if utt_id:
+                saved_utterance_ids.append(utt_id)
 
             if on_chunk_progress is not None:
                 await on_chunk_progress(idx, total_segments)
             await asyncio.sleep(0)
 
+        return saved_utterance_ids
+
+    async def _run_batch_archive_builtin_asr(
+        self,
+        *,
+        session_id: str,
+        archive_path: Path,
+        duration_ms: int,
+        offset_ms: int,
+        settings: AppSettings,
+        hotwords: list[str],
+        on_chunk_progress=None,
+    ) -> list[str]:
+        runtime, options, model_id, hotwords_tuple, speaker_tracker, supports_diarization = (
+            await self._prepare_builtin_batch_runtime(settings, hotwords)
+        )
+
+        used_vad, seg_ranges = await asyncio.to_thread(
+            segment_wav_archive_for_batch, archive_path, runtime
+        )
+        total_segments = len(seg_ranges)
+        if total_segments == 0:
+            if on_chunk_progress is not None:
+                await on_chunk_progress(1, 1)
+            return []
+
+        run_id = uuid4().hex
+        saved_utterance_ids: list[str] = []
+        last_final_ms = offset_ms
+        end_cap = offset_ms + duration_ms
+
+        for idx, (seg_start_ms, seg_end_ms) in enumerate(seg_ranges, start=1):
+            slice_pcm = await asyncio.to_thread(
+                self.audio.read_pcm_window, session_id, seg_start_ms, seg_end_ms
+            )
+            if slice_pcm:
+                pcm_payload = None if used_vad else slice_pcm
+                float_payload = pcm16le_to_floats(slice_pcm) if used_vad else None
+                utt_id, last_final_ms = await self._decode_and_save_batch_segment(
+                    runtime=runtime,
+                    options=options,
+                    model_id=model_id,
+                    hotwords_tuple=hotwords_tuple,
+                    speaker_tracker=speaker_tracker,
+                    supports_diarization=supports_diarization,
+                    run_id=run_id,
+                    session_id=session_id,
+                    pcm_payload=pcm_payload,
+                    float_payload=float_payload,
+                    seg_start_ms=seg_start_ms,
+                    seg_end_ms=seg_end_ms,
+                    offset_ms=offset_ms,
+                    end_cap=end_cap,
+                    last_final_ms=last_final_ms,
+                )
+                if utt_id:
+                    saved_utterance_ids.append(utt_id)
+
+            if on_chunk_progress is not None:
+                await on_chunk_progress(idx, total_segments)
+            await asyncio.sleep(0)
+
+        return saved_utterance_ids
+
+    async def _run_batch_archive_through_asr(
+        self,
+        *,
+        session_id: str,
+        archive_path: Path,
+        duration_ms: int,
+        offset_ms: int,
+        settings: AppSettings,
+        hotwords: list[str],
+        on_chunk_progress=None,
+    ) -> list[str]:
+        config = self.active_asr(settings)
+        if config.protocol == "builtin-free-asr":
+            return await self._run_batch_archive_builtin_asr(
+                session_id=session_id,
+                archive_path=archive_path,
+                duration_ms=duration_ms,
+                offset_ms=offset_ms,
+                settings=settings,
+                hotwords=hotwords,
+                on_chunk_progress=on_chunk_progress,
+            )
+
+        options = recognition_options(settings, hotwords)
+        adapter = build_adapter(self.client, config, options, builtin_asr=self.builtin_asr)
+        run_id = uuid4().hex
+        saved_utterance_ids: list[str] = []
+        last_final_ms = offset_ms
+        sent_bytes = 0
+        total_bytes = max(1, archive_path.stat().st_size - WAV_HEADER.size)
+
+        async def read_loop():
+            nonlocal last_final_ms
+            async for result in adapter.results():
+                if not result.final:
+                    continue
+                text = result.text.strip()[:16_000]
+                if not text:
+                    continue
+                channel = "default"
+                if options.diarization and result.speaker is not None:
+                    channel = sha256(f"{run_id}:{result.speaker}".encode()).hexdigest()
+                end_cap = offset_ms + sent_bytes // BYTES_PER_MS
+                start = last_final_ms if result.start_ms is None else offset_ms + result.start_ms
+                start = min(start, end_cap)
+                end = end_cap if result.end_ms is None else min(end_cap, offset_ms + result.end_ms)
+                end = max(start, end)
+                last_final_ms = max(last_final_ms, end)
+                async with self.locks.get("transcript:" + session_id):
+                    final, initial = await self.repo.save_final(session_id, channel, text, start, end)
+                    saved_utterance_ids.append(final.utterance.id)
+                    if initial is not None:
+                        await self.publish(session_id, "segments.regrouped", {"segments": [initial.wire()]})
+                    await self.publish(session_id, "utterance.final", final.wire())
+
+        def _read_chunk(fp, step_bytes: int) -> bytes:
+            return fp.read(step_bytes)
+
+        await adapter.start()
+        reader = asyncio.create_task(read_loop())
+        try:
+            step = 16000  # 500ms PCM per chunk
+            with archive_path.open("rb") as fh:
+                fh.seek(WAV_HEADER.size)
+                while True:
+                    if reader.done():
+                        reader.result()
+                    chunk = await asyncio.to_thread(_read_chunk, fh, step)
+                    if not chunk:
+                        break
+                    sent_bytes += len(chunk)
+                    await adapter.send_audio(chunk)
+                    if on_chunk_progress is not None:
+                        await on_chunk_progress(sent_bytes, total_bytes)
+                    await asyncio.sleep(0.01)
+            async with asyncio.timeout(30):
+                await adapter.finish()
+                await reader
+        finally:
+            if not reader.done():
+                reader.cancel()
+            with CancelScope(shield=True):
+                await asyncio.gather(reader, return_exceptions=True)
+                await adapter.close()
         return saved_utterance_ids
 
     async def _run_batch_pcm_through_asr(
@@ -342,132 +547,211 @@ class ClassroomStreams:
         folder_id: str | None,
         title: str | None,
         file_name: str,
-        raw_media: bytes,
+        raw_media: bytes | None = None,
+        media_path: Path | None = None,
+        cleanup_media_path: bool = False,
     ) -> AsyncIterator[dict]:
         settings = await self.settings.get()
         self.active_asr(settings)
 
         async def generator() -> AsyncIterator[dict]:
-            yield {
-                "type": "progress",
-                "stage": "decoding",
-                "downloadedBytes": 0,
-                "totalBytes": len(raw_media),
-                "percent": 8,
-            }
-            pcm = await decode_media_to_pcm16k(raw_media, file_name)
-            duration_ms = len(pcm) // BYTES_PER_MS
-            if duration_ms < 200:
-                raise AppError(400, "INVALID_AUDIO_FILE", "音频有效时长过短，无法创建课堂")
-
-            created = await self.repo.create_session(folder_id)
-            session_id = created.session.id
-            clean_title = (title or Path(file_name).stem or created.session.title).strip()[:200]
-            await self.repo.patch_session(
-                session_id,
-                SessionPatch(title=clean_title, status="paused", duration_seconds=max(1, duration_ms // 1000)),
-            )
-
-            archive_path = self.audio.path(session_id)
-
-            def _write_archive():
-                arc = AudioArchive(archive_path)
-                try:
-                    arc.append(pcm)
-                finally:
-                    arc.close()
-
-            await asyncio.to_thread(_write_archive)
-            await self.repo.checkpoint(session_id, duration_ms, status="paused", audio_path=str(archive_path))
-
-            hotwords = await self.ai.merged_hotwords(session_id, settings)
-            last_pct = 15
-            yield {
-                "type": "progress",
-                "stage": "transcribing",
-                "downloadedBytes": 0,
-                "totalBytes": len(pcm),
-                "percent": last_pct,
-            }
-
-            progress_queue: asyncio.Queue[int] = asyncio.Queue()
-
-            async def report_progress(done_units: int, total_units: int):
-                nonlocal last_pct
-                pct = min(85, 15 + int((done_units / max(1, total_units)) * 70))
-                if pct > last_pct:
-                    last_pct = pct
-                    progress_queue.put_nowait(pct)
-
-            asr_task = asyncio.create_task(
-                self._run_batch_pcm_through_asr(
-                    session_id=session_id,
-                    pcm=pcm,
-                    offset_ms=0,
-                    settings=settings,
-                    hotwords=hotwords,
-                    on_chunk_progress=report_progress,
-                )
-            )
+            temp_input_path: Path | None = None
+            temp_archive_path: Path | None = None
+            should_unlink_src = cleanup_media_path
             try:
-                while not asr_task.done():
-                    try:
-                        pct = await asyncio.wait_for(progress_queue.get(), timeout=0.2)
+                src_path = media_path
+                if src_path is None:
+                    raw = raw_media or b""
+                    if not raw:
+                        raise AppError(400, "INVALID_AUDIO_FILE", "导入的音频文件为空")
+                    raw_ext = Path(file_name).suffix.lower() if file_name else ""
+                    safe_ext = raw_ext if re.fullmatch(r"\.[a-z0-9]{1,8}", raw_ext) else ".bin"
+
+                    def _write_temp() -> Path:
+                        with tempfile.NamedTemporaryFile(delete=False, suffix=safe_ext) as fh:
+                            fh.write(raw)
+                            return Path(fh.name)
+
+                    temp_input_path = await asyncio.to_thread(_write_temp)
+                    src_path = temp_input_path
+                    should_unlink_src = True
+                elif should_unlink_src:
+                    temp_input_path = src_path
+
+                media_size = int(src_path.stat().st_size) if src_path.is_file() else 0
+                yield {
+                    "type": "progress",
+                    "stage": "decoding",
+                    "downloadedBytes": 0,
+                    "totalBytes": media_size,
+                    "percent": 8,
+                }
+
+                temp_archive_path = self.audio.directory / f".importing_{uuid4().hex}.wav"
+                loop = asyncio.get_running_loop()
+                decode_progress_q: asyncio.Queue[int] = asyncio.Queue()
+                last_decode_pct = 8
+
+                def on_decode_progress(done_units: int, total_units: int) -> None:
+                    nonlocal last_decode_pct
+                    pct = min(14, 8 + int((done_units / max(1, total_units)) * 6))
+                    if pct > last_decode_pct:
+                        last_decode_pct = pct
+                        loop.call_soon_threadsafe(decode_progress_q.put_nowait, pct)
+
+                decode_task = asyncio.create_task(
+                    decode_media_file_to_archive(
+                        src_path,
+                        temp_archive_path,
+                        file_name,
+                        on_progress=on_decode_progress,
+                    )
+                )
+                try:
+                    while not decode_task.done():
+                        try:
+                            pct = await asyncio.wait_for(decode_progress_q.get(), timeout=0.2)
+                            yield {
+                                "type": "progress",
+                                "stage": "decoding",
+                                "downloadedBytes": 0,
+                                "totalBytes": media_size,
+                                "percent": pct,
+                            }
+                        except TimeoutError:
+                            pass
+                    while not decode_progress_q.empty():
+                        pct = decode_progress_q.get_nowait()
+                        yield {
+                            "type": "progress",
+                            "stage": "decoding",
+                            "downloadedBytes": 0,
+                            "totalBytes": media_size,
+                            "percent": pct,
+                        }
+                    pcm_bytes = await decode_task
+                finally:
+                    if not decode_task.done():
+                        decode_task.cancel()
+                    with CancelScope(shield=True):
+                        await asyncio.gather(decode_task, return_exceptions=True)
+
+                duration_ms = pcm_bytes // BYTES_PER_MS
+                if duration_ms < 200:
+                    raise AppError(400, "INVALID_AUDIO_FILE", "音频有效时长过短，无法创建课堂")
+
+                created = await self.repo.create_session(folder_id)
+                session_id = created.session.id
+                clean_title = (title or Path(file_name).stem or created.session.title).strip()[:200]
+                await self.repo.patch_session(
+                    session_id,
+                    SessionPatch(title=clean_title, status="paused", duration_seconds=max(1, duration_ms // 1000)),
+                )
+
+                archive_path = self.audio.path(session_id)
+                await asyncio.to_thread(temp_archive_path.replace, archive_path)
+                temp_archive_path = None
+                await self.repo.checkpoint(session_id, duration_ms, status="paused", audio_path=str(archive_path))
+
+                # 原临时输入文件在转码落盘后即可立即释放，减少磁盘占用
+                if temp_input_path is not None and should_unlink_src:
+                    temp_input_path.unlink(missing_ok=True)
+                    temp_input_path = None
+
+                hotwords = await self.ai.merged_hotwords(session_id, settings)
+                last_pct = 15
+                yield {
+                    "type": "progress",
+                    "stage": "transcribing",
+                    "downloadedBytes": 0,
+                    "totalBytes": pcm_bytes,
+                    "percent": last_pct,
+                }
+
+                progress_queue: asyncio.Queue[int] = asyncio.Queue()
+
+                async def report_progress(done_units: int, total_units: int):
+                    nonlocal last_pct
+                    pct = min(85, 15 + int((done_units / max(1, total_units)) * 70))
+                    if pct > last_pct:
+                        last_pct = pct
+                        progress_queue.put_nowait(pct)
+
+                asr_task = asyncio.create_task(
+                    self._run_batch_archive_through_asr(
+                        session_id=session_id,
+                        archive_path=archive_path,
+                        duration_ms=duration_ms,
+                        offset_ms=0,
+                        settings=settings,
+                        hotwords=hotwords,
+                        on_chunk_progress=report_progress,
+                    )
+                )
+                try:
+                    while not asr_task.done():
+                        try:
+                            pct = await asyncio.wait_for(progress_queue.get(), timeout=0.2)
+                            yield {
+                                "type": "progress",
+                                "stage": "transcribing",
+                                "downloadedBytes": 0,
+                                "totalBytes": pcm_bytes,
+                                "percent": pct,
+                            }
+                        except TimeoutError:
+                            pass
+                    while not progress_queue.empty():
+                        pct = progress_queue.get_nowait()
                         yield {
                             "type": "progress",
                             "stage": "transcribing",
                             "downloadedBytes": 0,
-                            "totalBytes": len(pcm),
+                            "totalBytes": pcm_bytes,
                             "percent": pct,
                         }
-                    except TimeoutError:
-                        pass
-                while not progress_queue.empty():
-                    pct = progress_queue.get_nowait()
-                    yield {
-                        "type": "progress",
-                        "stage": "transcribing",
-                        "downloadedBytes": 0,
-                        "totalBytes": len(pcm),
-                        "percent": pct,
-                    }
-                utt_ids = await asr_task
-            finally:
-                if not asr_task.done():
-                    asr_task.cancel()
-                with CancelScope(shield=True):
-                    await asyncio.gather(asr_task, return_exceptions=True)
+                    utt_ids = await asr_task
+                finally:
+                    if not asr_task.done():
+                        asr_task.cancel()
+                    with CancelScope(shield=True):
+                        await asyncio.gather(asr_task, return_exceptions=True)
 
-            if utt_ids:
-                yield {
-                    "type": "progress",
-                    "stage": "refining",
-                    "downloadedBytes": len(pcm),
-                    "totalBytes": len(pcm),
-                    "percent": 88,
-                }
-                substantive = await self.pipeline._filter_fillers(
-                    utt_ids, session_id=session_id, settings=settings,
-                )
-                download_prompt_sent = bool(substantive) and self.pipeline.should_prompt_for_opencode(settings)
-                if download_prompt_sent:
-                    yield {"type": "opencode-required"}
-                for i in range(0, len(substantive), 10):
-                    batch = substantive[i:i + 10]
-                    await self.pipeline.process_batch(
-                        session_id, batch, settings, download_prompt_sent=download_prompt_sent,
-                    )
-                    refine_pct = min(98, 88 + int((min(len(substantive), i + len(batch)) / max(1, len(substantive))) * 10))
+                if utt_ids:
                     yield {
                         "type": "progress",
                         "stage": "refining",
-                        "downloadedBytes": len(pcm),
-                        "totalBytes": len(pcm),
-                        "percent": refine_pct,
+                        "downloadedBytes": pcm_bytes,
+                        "totalBytes": pcm_bytes,
+                        "percent": 88,
                     }
+                    substantive = await self.pipeline._filter_fillers(
+                        utt_ids, session_id=session_id, settings=settings,
+                    )
+                    download_prompt_sent = bool(substantive) and self.pipeline.should_prompt_for_opencode(settings)
+                    if download_prompt_sent:
+                        yield {"type": "opencode-required"}
+                    for i in range(0, len(substantive), 10):
+                        batch = substantive[i:i + 10]
+                        await self.pipeline.process_batch(
+                            session_id, batch, settings, download_prompt_sent=download_prompt_sent,
+                        )
+                        refine_pct = min(98, 88 + int((min(len(substantive), i + len(batch)) / max(1, len(substantive))) * 10))
+                        yield {
+                            "type": "progress",
+                            "stage": "refining",
+                            "downloadedBytes": pcm_bytes,
+                            "totalBytes": pcm_bytes,
+                            "percent": refine_pct,
+                        }
 
-            final_ws = await self.repo.workspace(session_id, audio_duration_ms=duration_ms)
-            yield {"type": "done", "data": final_ws.wire()}
+                final_ws = await self.repo.workspace(session_id, audio_duration_ms=duration_ms)
+                yield {"type": "done", "data": final_ws.wire()}
+            finally:
+                if temp_archive_path is not None:
+                    temp_archive_path.unlink(missing_ok=True)
+                if temp_input_path is not None and should_unlink_src:
+                    temp_input_path.unlink(missing_ok=True)
 
         return generator()
 

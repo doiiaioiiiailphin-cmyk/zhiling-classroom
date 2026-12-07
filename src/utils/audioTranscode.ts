@@ -1,5 +1,8 @@
-const AUDIO_PASSTHROUGH_BYTES = 60 * 1024 * 1024;
-const VIDEO_PASSTHROUGH_BYTES = 35 * 1024 * 1024;
+import { isDesktopShell } from './desktopBridge';
+
+const AUDIO_PASSTHROUGH_BYTES = 15 * 1024 * 1024;
+const VIDEO_PASSTHROUGH_BYTES = 10 * 1024 * 1024;
+const DESKTOP_PASSTHROUGH_BYTES = 10 * 1024 * 1024;
 const DECODE_TIMEOUT_MS = 20_000;
 const VIDEO_CONTAINER_RE = /\.(mp4|mkv|mov|avi|webm|flv|ts|m4v)$/i;
 
@@ -112,12 +115,13 @@ export async function transcodeTo16kWavInBrowser(
   const isVideo = VIDEO_CONTAINER_RE.test(lowerName) || file.type.startsWith('video/');
   const maxBytes = isVideo ? VIDEO_PASSTHROUGH_BYTES : AUDIO_PASSTHROUGH_BYTES;
 
-  // WAV 文件直接交由后端极速矢量重采样；大文件/长视频避免 WebAudio 解压爆内存，交由后端 FFmpeg 处理
+  // WAV 文件及较大音视频直接交由后端流式处理；桌面壳内大于 10MB 也直接跳过 WebAudio，避免渲染/GPU 内存暴涨
   if (
     lowerName.endsWith('.wav') ||
     file.type === 'audio/wav' ||
     file.type === 'audio/x-wav' ||
     file.size > maxBytes ||
+    (isDesktopShell() && file.size > DESKTOP_PASSTHROUGH_BYTES) ||
     typeof AudioContext === 'undefined'
   ) {
     return { blob: file, name: file.name };
