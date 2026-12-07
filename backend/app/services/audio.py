@@ -5,6 +5,7 @@ import os
 import re
 import struct
 import sys
+import tempfile
 import wave
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -273,15 +274,52 @@ def _decode_wav_to_pcm16k_mono(data: bytes) -> bytes:
             nframes = wf.getnframes()
             if channels < 1 or framerate < 1000:
                 raise ValueError("Invalid WAV params")
-            if channels == 1 and sampwidth == 2 and framerate == SAMPLE_RATE:
+            if sampwidth == 2 and channels == 1 and framerate == SAMPLE_RATE:
                 raw = wf.readframes(nframes)
                 return raw[: len(raw) & ~1]
 
             raw = wf.readframes(nframes)
-            mono_samples = array("h")
             frame_stride = channels * sampwidth
             total_frames = len(raw) // frame_stride
+            if total_frames <= 0:
+                return b""
 
+            try:
+                import numpy as np  # type: ignore
+
+                if sampwidth == 2:
+                    arr = np.frombuffer(raw[: total_frames * channels * 2], dtype="<i2").astype(np.float32)
+                elif sampwidth == 1:
+                    arr = (np.frombuffer(raw[: total_frames * channels], dtype=np.uint8).astype(np.float32) - 128.0) * 256.0
+                elif sampwidth == 3:
+                    raw_u8 = np.frombuffer(raw[: total_frames * channels * 3], dtype=np.uint8).reshape(-1, 3)
+                    s24 = (
+                        raw_u8[:, 0].astype(np.int32)
+                        | (raw_u8[:, 1].astype(np.int32) << 8)
+                        | (raw_u8[:, 2].astype(np.int8).astype(np.int32) << 16)
+                    )
+                    arr = (s24 >> 8).astype(np.float32)
+                elif sampwidth == 4:
+                    arr = (np.frombuffer(raw[: total_frames * channels * 4], dtype="<i4") >> 16).astype(np.float32)
+                else:
+                    raise ValueError("Unsupported sample width")
+
+                mono = arr.reshape(total_frames, channels).mean(axis=1) if channels > 1 else arr
+                if mono.size == 0:
+                    return b""
+                if framerate != SAMPLE_RATE:
+                    out_len = max(1, int(mono.size * SAMPLE_RATE / framerate))
+                    ratio = framerate / float(SAMPLE_RATE)
+                    pos = np.minimum(np.arange(out_len, dtype=np.float64) * ratio, float(max(0, mono.size - 1)))
+                    i0 = np.floor(pos).astype(np.int64)
+                    i1 = np.minimum(i0 + 1, mono.size - 1)
+                    frac = (pos - i0).astype(np.float32)
+                    mono = mono[i0] + (mono[i1] - mono[i0]) * frac
+                return np.clip(np.rint(mono), -32768.0, 32767.0).astype("<i2").tobytes()
+            except ImportError:
+                pass
+
+            mono_samples = array("h")
             if sampwidth == 2 and channels == 1:
                 mono_samples.frombytes(raw[: total_frames * 2])
                 if sys.byteorder == "big":
@@ -346,22 +384,59 @@ async def decode_media_to_pcm16k(data: bytes, file_name: str = "") -> bytes:
     if data[:4] == b"RIFF" and data[8:12] == b"WAVE":
         return await asyncio.to_thread(_decode_wav_to_pcm16k_mono, data)
 
+    raw_ext = Path(file_name).suffix.lower() if file_name else ""
+    safe_ext = raw_ext if re.fullmatch(r"\.[a-z0-9]{1,8}", raw_ext) else ".bin"
     options = {"creationflags": 0x08000000} if os.name == "nt" else {}
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            "ffmpeg", "-nostdin", "-loglevel", "error",
-            "-i", "pipe:0", "-vn", "-ac", "1", "-ar", str(SAMPLE_RATE), "-f", "s16le", "pipe:1",
-            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            **options,
-        )
-    except (FileNotFoundError, NotImplementedError):
-        raise AppError(
-            400,
-            "FFMPEG_REQUIRED",
-            f"解码 {Path(file_name).suffix or '该格式'} 需要浏览器音频解码或本机安装 FFmpeg",
-        ) from None
 
-    stdout, _ = await proc.communicate(data)
-    if proc.returncode != 0 or not stdout:
-        raise AppError(400, "INVALID_AUDIO_FILE", "无法从所选音视频文件中提取有效音轨")
-    return stdout[: len(stdout) & ~1]
+    def _create_temp_paths() -> tuple[Path, Path]:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=safe_ext) as fin:
+            fin.write(data)
+            in_path = Path(fin.name)
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".pcm") as fout:
+            out_path = Path(fout.name)
+        return in_path, out_path
+
+    in_path, out_path = await asyncio.to_thread(_create_temp_paths)
+    proc = None
+    try:
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "ffmpeg", "-y", "-nostdin", "-loglevel", "error",
+                "-i", str(in_path), "-vn", "-ac", "1", "-ar", str(SAMPLE_RATE), "-f", "s16le", str(out_path),
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                **options,
+            )
+        except (FileNotFoundError, NotImplementedError):
+            raise AppError(
+                400,
+                "FFMPEG_REQUIRED",
+                f"解码 {Path(file_name).suffix or '该格式'} 需要浏览器音频解码或本机安装 FFmpeg",
+            ) from None
+
+        try:
+            async with asyncio.timeout(120):
+                await proc.communicate()
+        except TimeoutError:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                await proc.wait()
+            raise AppError(408, "AUDIO_DECODE_TIMEOUT", "音视频解码超时，建议先转为标准 WAV/MP3 后再导入") from None
+
+        pcm = await asyncio.to_thread(out_path.read_bytes)
+        if proc.returncode != 0 or not pcm:
+            raise AppError(400, "INVALID_AUDIO_FILE", "无法从所选音视频文件中提取有效音轨")
+        return pcm[: len(pcm) & ~1]
+    finally:
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+                await proc.wait()
+            except Exception:
+                pass
+        in_path.unlink(missing_ok=True)
+        out_path.unlink(missing_ok=True)

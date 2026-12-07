@@ -1,14 +1,18 @@
 import asyncio
+import io
+import math
 import shutil
+import struct
 import subprocess
 import tempfile
+import time
 import unittest
 import wave
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from backend.app.services.audio import AudioArchive, WebmDecoder
+from backend.app.services.audio import AudioArchive, WebmDecoder, decode_media_to_pcm16k
 from backend.app.services.stream import ClassroomConnection
 
 
@@ -79,3 +83,39 @@ class AudioTests(unittest.IsolatedAsyncioTestCase):
                 [call.args for call in connection.store_pcm.await_args_list[-3:]],
                 [(next_run, silent), (next_run, silent), (next_run, voiced)],
             )
+
+    async def test_decode_wav_stereo_48k_vectorized_fast_and_accurate(self):
+        sr = 48000
+        duration_s = 2
+        frames = sr * duration_s
+        interleaved = []
+        for i in range(frames):
+            val = int(math.sin(2.0 * math.pi * 440.0 * i / sr) * 12000)
+            interleaved.append(val)
+            interleaved.append(val)
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(2)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(struct.pack(f"<{len(interleaved)}h", *interleaved))
+
+        t0 = time.monotonic()
+        pcm = await decode_media_to_pcm16k(buf.getvalue(), "lecture_stereo_48k.wav")
+        elapsed = time.monotonic() - t0
+        self.assertEqual(len(pcm), duration_s * 16000 * 2)
+        self.assertLess(elapsed, 0.5)
+        self.assertTrue(any(pcm))
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg optional for container decode")
+    async def test_decode_media_ffmpeg_seekable_temp_file_mp4(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mp4_path = Path(tmp) / "clip.mp4"
+            await asyncio.to_thread(subprocess.check_call, [
+                "ffmpeg", "-y", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i",
+                "sine=frequency=520:sample_rate=44100:duration=0.4",
+                "-c:a", "aac", "-f", "mp4", str(mp4_path),
+            ])
+            pcm = await decode_media_to_pcm16k(mp4_path.read_bytes(), "clip.mp4")
+        self.assertGreaterEqual(len(pcm), 10_000)
+        self.assertTrue(any(pcm))

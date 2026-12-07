@@ -3117,7 +3117,34 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           return;
         }
 
+        upsertBackgroundTask({
+          id: 'audio-import',
+          kind: 'audio-import',
+          title: `导入音视频 · ${finalTitle}`,
+          detail: '正在准备本地音轨...',
+          status: 'running',
+          percent: 4,
+        });
         const prepared = await transcodeTo16kWavInBrowser(file);
+        set((state) => ({
+          audioImportState: {
+            ...state.audioImportState,
+            progress: {
+              stage: 'decoding',
+              downloadedBytes: 0,
+              totalBytes: prepared.blob.size,
+              percent: 7,
+            },
+          },
+        }));
+        upsertBackgroundTask({
+          id: 'audio-import',
+          kind: 'audio-import',
+          title: `导入音视频 · ${finalTitle}`,
+          detail: '正在上传音视频至本地服务...',
+          status: 'running',
+          percent: 7,
+        });
         const payload = await api.streamImportAudio(
           prepared.blob,
           {
