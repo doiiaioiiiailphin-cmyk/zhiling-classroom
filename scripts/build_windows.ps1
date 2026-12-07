@@ -24,10 +24,27 @@ if ($LASTEXITCODE -ne 0) {
     throw "前端构建失败"
 }
 
-Write-Host "[3/4] 准备 Windows 桌面包依赖（含本地 SenseVoice / sherpa-onnx 引擎）..." -ForegroundColor Cyan
-python -m pip install -r "$Root\backend\requirements-runtime.txt" pywebview pyinstaller
+Write-Host "[3/4] 准备 Windows 桌面包依赖（含 CUDA GPU 版 sherpa-onnx 引擎）..." -ForegroundColor Cyan
+$BaseReqs = Get-Content "$Root\backend\requirements-runtime.txt" | Where-Object {
+    $_ -and ($_ -notmatch '^\s*#') -and ($_ -notmatch '^\s*sherpa-onnx\b')
+}
+python -m pip install @BaseReqs pywebview pyinstaller
 if ($LASTEXITCODE -ne 0) {
     throw "依赖安装失败"
+}
+python -c "import pathlib, sherpa_onnx; p = pathlib.Path(sherpa_onnx.__file__).parent; raise SystemExit(0 if any(p.rglob('onnxruntime_providers_cuda.dll')) else 1)"
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "正在安装 Windows CUDA 12 版 sherpa-onnx..." -ForegroundColor Yellow
+    python -m pip uninstall -y sherpa-onnx sherpa-onnx-core
+    $PyTag = python -c "import sys; print(f'cp{sys.version_info[0]}{sys.version_info[1]}')"
+    $CudaWheelUrl = "https://hf-mirror.com/csukuangfj2/sherpa-onnx-wheels/resolve/main/cuda/2.0.1/sherpa_onnx-2.0.1%2Bcuda12.cudnn9-$PyTag-$PyTag-win_amd64.whl"
+    python -m pip install --no-cache-dir "$CudaWheelUrl"
+    if ($LASTEXITCODE -ne 0) {
+        python -m pip install --no-cache-dir "sherpa-onnx==2.0.1+cuda12.cudnn9" --no-index -f https://k2-fsa.github.io/sherpa/onnx/cuda.html
+        if ($LASTEXITCODE -ne 0) {
+            throw "Windows CUDA 版 sherpa-onnx 安装失败"
+        }
+    }
 }
 
 Write-Host "[4/4] 使用 PyInstaller 构建 Windows 独立桌面客户端 (release/ZhilingClassroom)..." -ForegroundColor Cyan

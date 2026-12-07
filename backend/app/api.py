@@ -641,6 +641,18 @@ async def delete_local_asr_model(model_id: str, request: Request) -> Data[LocalA
     return Data(data=LocalAsrCatalogStatus.model_validate(status))
 
 
+@router.post("/addons/builtin-free-asr/cuda/download/stream")
+async def download_cuda_runtime_stream(
+    request: Request, body: LocalAsrDownloadRequest,
+) -> StreamingResponse:
+    if not body.confirmed:
+        raise AppError(400, "ASR_DOWNLOAD_NOT_CONFIRMED", "请先确认下载 CUDA 12 GPU 加速运行库")
+    events = request.app.state.builtin_asr.download_cuda_runtime_stream(
+        request.app.state.http, target_base_dir=body.target_base_dir
+    )
+    return StreamingResponse(sse_encode(events), media_type="text/event-stream", headers=SSE_HEADERS)
+
+
 @router.get("/addons/webrtc-aec3")
 async def get_aec3_addon(request: Request, response: Response) -> Data[Aec3AddonStatus]:
     response.headers["Cache-Control"] = "no-store"

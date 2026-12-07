@@ -190,7 +190,7 @@ def _drain_vad_ranges_into(vad, out: list[tuple[int, int]]) -> int:
     return added
 
 
-def _segment_wav_archive_energy(archive_path: Path) -> list[tuple[int, int]]:
+def _segment_wav_archive_energy(archive_path: Path, on_progress=None) -> list[tuple[int, int]]:
     """流式遍历磁盘 WAV Archive，按能量门限生成 (start_ms, end_ms) 分段列表（恒定低内存）。"""
     segments: list[tuple[int, int]] = []
     step = BYTES_PER_MS * 20
@@ -201,6 +201,9 @@ def _segment_wav_archive_energy(archive_path: Path) -> list[tuple[int, int]]:
     speech_ms = 0
     silence_ms = 0
     pre_max_ms = _PRE_ROLL_CHUNKS * 20
+    total_pcm = max(1, archive_path.stat().st_size - WAV_HEADER.size)
+    scanned_bytes = 0
+    last_cb_bytes = 0
 
     with archive_path.open("rb") as fh:
         fh.seek(WAV_HEADER.size)
@@ -209,6 +212,7 @@ def _segment_wav_archive_energy(archive_path: Path) -> list[tuple[int, int]]:
             block = fh.read(65_536)
             if not block:
                 break
+            scanned_bytes += len(block)
             buf = carry + block if carry else block
             usable = (len(buf) // step) * step
             carry = buf[usable:]
@@ -248,6 +252,9 @@ def _segment_wav_archive_energy(archive_path: Path) -> list[tuple[int, int]]:
                     in_speech = False
                     speech_ms = 0
                     silence_ms = 0
+            if on_progress is not None and (scanned_bytes - last_cb_bytes >= 1_600_000 or scanned_bytes >= total_pcm):
+                last_cb_bytes = scanned_bytes
+                on_progress(min(scanned_bytes, total_pcm), total_pcm)
         if len(carry) >= 2:
             tail = carry[: len(carry) & ~1]
             chunk_ms = max(1, len(tail) // BYTES_PER_MS)
@@ -275,6 +282,7 @@ def _segment_wav_archive_energy(archive_path: Path) -> list[tuple[int, int]]:
 def segment_wav_archive_for_batch(
     archive_path: Path,
     runtime: BuiltinAsrRuntime,
+    on_progress=None,
 ) -> tuple[bool, list[tuple[int, int]]]:
     """
     流式遍历磁盘 16kHz WAV Archive，仅返回 (used_vad, [(start_ms, end_ms), ...])，
@@ -282,6 +290,10 @@ def segment_wav_archive_for_batch(
     """
     if not archive_path.is_file() or archive_path.stat().st_size <= WAV_HEADER.size:
         return False, []
+
+    total_pcm = max(1, archive_path.stat().st_size - WAV_HEADER.size)
+    scanned_bytes = 0
+    last_cb_bytes = 0
 
     create_vad = getattr(runtime, "create_vad", None)
     if callable(create_vad):
@@ -305,6 +317,7 @@ def segment_wav_archive_for_batch(
                         block = fh.read(read_bytes)
                         if not block:
                             break
+                        scanned_bytes += len(block)
                         buf = carry + block if carry else block
                         usable = len(buf) & ~1
                         carry = buf[usable:]
@@ -324,6 +337,11 @@ def segment_wav_archive_for_batch(
                             _drain_vad_ranges_into(vad, vad_ranges)
                             pos += _VAD_WINDOW_SIZE
                         tail_floats = list(combined[pos:]) if pos < total_len else []
+                        if on_progress is not None and (
+                            scanned_bytes - last_cb_bytes >= 1_600_000 or scanned_bytes >= total_pcm
+                        ):
+                            last_cb_bytes = scanned_bytes
+                            on_progress(min(scanned_bytes, total_pcm), total_pcm)
 
                 if tail_floats:
                     if len(tail_floats) < _VAD_WINDOW_SIZE:
@@ -340,7 +358,7 @@ def segment_wav_archive_for_batch(
                     exc,
                 )
 
-    return False, _segment_wav_archive_energy(archive_path)
+    return False, _segment_wav_archive_energy(archive_path, on_progress=on_progress)
 
 
 class BuiltinFreeAsrAdapter(ASRStreamAdapter):

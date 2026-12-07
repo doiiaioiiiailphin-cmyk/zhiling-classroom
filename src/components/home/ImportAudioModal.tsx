@@ -30,6 +30,7 @@ export const ImportAudioModal: React.FC = () => {
   const audioImportState = useAppStore((s) => s.audioImportState);
   const startBackgroundAudioImport = useAppStore((s) => s.startBackgroundAudioImport);
   const startBackgroundAudioPathImport = useAppStore((s) => s.startBackgroundAudioPathImport);
+  const cancelAudioImport = useAppStore((s) => s.cancelAudioImport);
 
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [selectedLocalFile, setSelectedLocalFile] = useState<SelectedLocalMedia | null>(null);
@@ -190,12 +191,12 @@ export const ImportAudioModal: React.FC = () => {
 
         {importing && (
           <div className="rounded-xl border border-[#BEDAFF] bg-white p-4 space-y-2">
-            <div className="flex items-center justify-between text-[14px]">
-              <span className="font-medium text-[#1456F0] inline-flex items-center gap-2">
+            <div className="flex items-center justify-between gap-2 text-[14px]">
+              <span className="font-medium text-[#1456F0] inline-flex items-center gap-2 min-w-0">
                 <Loader2 className="w-4 h-4 animate-spin shrink-0" />
-                <span>{describeStage(progress?.stage)}</span>
+                <span className="truncate">{progress?.detail || describeStage(progress?.stage)}</span>
               </span>
-              <span className="font-semibold text-[#1F2329] tabular-nums">
+              <span className="font-semibold text-[#1F2329] tabular-nums shrink-0">
                 {progress?.percent ?? 5}%
               </span>
             </div>
@@ -209,6 +210,15 @@ export const ImportAudioModal: React.FC = () => {
         )}
 
         <div className="flex flex-col-reverse sm:flex-row sm:items-center sm:justify-end gap-2.5 sm:gap-3 pt-1">
+          {importing && (
+            <button
+              type="button"
+              onClick={() => cancelAudioImport()}
+              className="min-h-10 py-2 px-4 w-full sm:w-auto rounded-lg border border-[#F5C2C0] bg-white hover:bg-[#FEECEC] text-[14px] font-medium text-[#D83931] inline-flex items-center justify-center whitespace-nowrap cursor-pointer sm:mr-auto"
+            >
+              取消导入
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setImportAudioModalOpen(false)}

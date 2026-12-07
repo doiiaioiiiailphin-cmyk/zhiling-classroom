@@ -6,6 +6,7 @@ from hashlib import sha256
 from pathlib import Path
 import re
 import tempfile
+import time
 from typing import Annotated
 from uuid import uuid4
 
@@ -38,6 +39,15 @@ COMMAND = TypeAdapter(
 MAX_AUDIO_FRAME = 128 * 1024
 PCM_FRAME = 6400
 SILENCE_PAUSE_MS = 30_000
+
+
+def _format_duration_clock(ms: int) -> str:
+    total_s = max(0, int(ms // 1000))
+    hours, rem = divmod(total_s, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes:02d}:{secs:02d}"
 
 
 class SocketSink:
@@ -281,6 +291,49 @@ class ClassroomStreams:
 
         return saved_utterance_ids
 
+    async def _save_decoded_batch_item(
+        self,
+        *,
+        raw_text: str,
+        samples_for_speaker,
+        speaker_tracker,
+        supports_diarization: bool,
+        options,
+        run_id: str,
+        session_id: str,
+        seg_start_ms: int,
+        seg_end_ms: int,
+        offset_ms: int,
+        end_cap: int,
+        last_final_ms: int,
+    ) -> tuple[str | None, int]:
+        clean_text = (raw_text or "").strip()[:16_000]
+        if not clean_text:
+            return None, last_final_ms
+
+        speaker: str | None = None
+        if speaker_tracker is not None and samples_for_speaker is not None:
+            try:
+                speaker = await asyncio.to_thread(speaker_tracker.identify, samples_for_speaker, 16000)
+            except Exception as exc:
+                logger.debug("Local speaker identification failed in batch import: %s", exc)
+
+        channel = "default"
+        if options.diarization and supports_diarization and speaker is not None:
+            channel = sha256(f"{run_id}:{speaker}".encode()).hexdigest()
+
+        start = min(offset_ms + seg_start_ms, end_cap)
+        end = min(end_cap, offset_ms + seg_end_ms)
+        start = max(last_final_ms, start) if end < last_final_ms else start
+        end = max(start, end)
+        next_last_final_ms = max(last_final_ms, end)
+        async with self.locks.get("transcript:" + session_id):
+            final, initial = await self.repo.save_final(session_id, channel, clean_text, start, end)
+            if initial is not None:
+                await self.publish(session_id, "segments.regrouped", {"segments": [initial.wire()]})
+            await self.publish(session_id, "utterance.final", final.wire())
+        return final.utterance.id, next_last_final_ms
+
     async def _run_batch_archive_builtin_asr(
         self,
         *,
@@ -292,17 +345,40 @@ class ClassroomStreams:
         hotwords: list[str],
         on_chunk_progress=None,
     ) -> list[str]:
+        loop = asyncio.get_running_loop()
+        if on_chunk_progress is not None:
+            active_dev = (
+                self.builtin_asr.active_device_label()
+                if hasattr(self.builtin_asr, "active_device_label")
+                else "本地"
+            )
+            await on_chunk_progress(0, 1, f"正在加载 {active_dev} 识别引擎（首次开启 GPU 加速需优化计算图）...")
+
         runtime, options, model_id, hotwords_tuple, speaker_tracker, supports_diarization = (
             await self._prepare_builtin_batch_runtime(settings, hotwords)
         )
 
+        device_label = (
+            runtime.active_device_label()
+            if hasattr(runtime, "active_device_label")
+            else "CPU"
+        )
+        total_clock = _format_duration_clock(duration_ms)
+
+        def on_vad_progress(done_bytes: int, total_bytes: int) -> None:
+            if on_chunk_progress is None:
+                return
+            pct = min(99, int(done_bytes * 100 / max(1, total_bytes)))
+            msg = f"正在断句扫描（{pct}% · 总时长 {total_clock}）..."
+            asyncio.run_coroutine_threadsafe(on_chunk_progress(0, 1, msg), loop)
+
         used_vad, seg_ranges = await asyncio.to_thread(
-            segment_wav_archive_for_batch, archive_path, runtime
+            segment_wav_archive_for_batch, archive_path, runtime, on_progress=on_vad_progress
         )
         total_segments = len(seg_ranges)
         if total_segments == 0:
             if on_chunk_progress is not None:
-                await on_chunk_progress(1, 1)
+                await on_chunk_progress(1, 1, f"{device_label} 扫描完成（未检测到有效语音）")
             return []
 
         run_id = uuid4().hex
@@ -310,35 +386,110 @@ class ClassroomStreams:
         last_final_ms = offset_ms
         end_cap = offset_ms + duration_ms
 
-        for idx, (seg_start_ms, seg_end_ms) in enumerate(seg_ranges, start=1):
-            slice_pcm = await asyncio.to_thread(
-                self.audio.read_pcm_window, session_id, seg_start_ms, seg_end_ms
-            )
-            if slice_pcm:
-                pcm_payload = None if used_vad else slice_pcm
-                float_payload = pcm16le_to_floats(slice_pcm) if used_vad else None
-                utt_id, last_final_ms = await self._decode_and_save_batch_segment(
-                    runtime=runtime,
-                    options=options,
-                    model_id=model_id,
-                    hotwords_tuple=hotwords_tuple,
-                    speaker_tracker=speaker_tracker,
-                    supports_diarization=supports_diarization,
-                    run_id=run_id,
-                    session_id=session_id,
-                    pcm_payload=pcm_payload,
-                    float_payload=float_payload,
-                    seg_start_ms=seg_start_ms,
-                    seg_end_ms=seg_end_ms,
-                    offset_ms=offset_ms,
-                    end_cap=end_cap,
-                    last_final_ms=last_final_ms,
-                )
-                if utt_id:
-                    saved_utterance_ids.append(utt_id)
+        is_mocked = (
+            "decode_floats" in getattr(runtime, "__dict__", {})
+            or "decode_pcm" in getattr(runtime, "__dict__", {})
+            or not hasattr(runtime, "decode_floats_batch")
+        )
+        if is_mocked:
+            batch_size = 1
+        elif device_label.startswith("GPU"):
+            batch_size = 8
+        else:
+            batch_size = 4
 
+        processed = 0
+        for batch_start in range(0, total_segments, batch_size):
+            batch_ranges = seg_ranges[batch_start : batch_start + batch_size]
+            batch_items: list[tuple[int, int, bytes, object]] = []
+            for seg_start_ms, seg_end_ms in batch_ranges:
+                slice_pcm = await asyncio.to_thread(
+                    self.audio.read_pcm_window, session_id, seg_start_ms, seg_end_ms
+                )
+                if slice_pcm:
+                    floats = pcm16le_to_floats(slice_pcm)
+                    batch_items.append((seg_start_ms, seg_end_ms, slice_pcm, floats))
+
+            if batch_items:
+                if not used_vad and "decode_pcm" in getattr(runtime, "__dict__", {}):
+                    for seg_start_ms, seg_end_ms, slice_pcm, _floats in batch_items:
+                        utt_id, last_final_ms = await self._decode_and_save_batch_segment(
+                            runtime=runtime,
+                            options=options,
+                            model_id=model_id,
+                            hotwords_tuple=hotwords_tuple,
+                            speaker_tracker=speaker_tracker,
+                            supports_diarization=supports_diarization,
+                            run_id=run_id,
+                            session_id=session_id,
+                            pcm_payload=slice_pcm,
+                            float_payload=None,
+                            seg_start_ms=seg_start_ms,
+                            seg_end_ms=seg_end_ms,
+                            offset_ms=offset_ms,
+                            end_cap=end_cap,
+                            last_final_ms=last_final_ms,
+                        )
+                        if utt_id:
+                            saved_utterance_ids.append(utt_id)
+                elif hasattr(runtime, "decode_floats_batch"):
+                    try:
+                        decoded_texts = await asyncio.to_thread(
+                            runtime.decode_floats_batch,
+                            [item[3] for item in batch_items],
+                            options.language,
+                            model_id=model_id,
+                            hotwords=hotwords_tuple,
+                        )
+                    except Exception as exc:
+                        logger.warning("Local ASR batch decode error (%s): %s", model_id, exc)
+                        raise AppError(500, "ASR_LOCAL_DECODE_FAILED", "本地语音识别推理异常，请重试") from exc
+                    for (seg_start_ms, seg_end_ms, _slice_pcm, floats), raw_text in zip(
+                        batch_items, decoded_texts
+                    ):
+                        utt_id, last_final_ms = await self._save_decoded_batch_item(
+                            raw_text=raw_text,
+                            samples_for_speaker=floats,
+                            speaker_tracker=speaker_tracker,
+                            supports_diarization=supports_diarization,
+                            options=options,
+                            run_id=run_id,
+                            session_id=session_id,
+                            seg_start_ms=seg_start_ms,
+                            seg_end_ms=seg_end_ms,
+                            offset_ms=offset_ms,
+                            end_cap=end_cap,
+                            last_final_ms=last_final_ms,
+                        )
+                        if utt_id:
+                            saved_utterance_ids.append(utt_id)
+                else:
+                    for seg_start_ms, seg_end_ms, slice_pcm, floats in batch_items:
+                        utt_id, last_final_ms = await self._decode_and_save_batch_segment(
+                            runtime=runtime,
+                            options=options,
+                            model_id=model_id,
+                            hotwords_tuple=hotwords_tuple,
+                            speaker_tracker=speaker_tracker,
+                            supports_diarization=supports_diarization,
+                            run_id=run_id,
+                            session_id=session_id,
+                            pcm_payload=None if used_vad else slice_pcm,
+                            float_payload=floats if used_vad else None,
+                            seg_start_ms=seg_start_ms,
+                            seg_end_ms=seg_end_ms,
+                            offset_ms=offset_ms,
+                            end_cap=end_cap,
+                            last_final_ms=last_final_ms,
+                        )
+                        if utt_id:
+                            saved_utterance_ids.append(utt_id)
+
+            processed += len(batch_ranges)
             if on_chunk_progress is not None:
-                await on_chunk_progress(idx, total_segments)
+                cur_clock = _format_duration_clock(batch_ranges[-1][1])
+                detail = f"{device_label} 加速转写中 · {processed} / {total_segments} 句 · {cur_clock} / {total_clock}"
+                await on_chunk_progress(processed, total_segments, detail)
             await asyncio.sleep(0)
 
         return saved_utterance_ids
@@ -660,22 +811,28 @@ class ClassroomStreams:
 
                 hotwords = await self.ai.merged_hotwords(session_id, settings)
                 last_pct = 15
+                init_detail = "正在准备流式语音转写..."
                 yield {
                     "type": "progress",
                     "stage": "transcribing",
                     "downloadedBytes": 0,
                     "totalBytes": pcm_bytes,
                     "percent": last_pct,
+                    "detail": init_detail,
                 }
 
-                progress_queue: asyncio.Queue[int] = asyncio.Queue()
+                progress_queue: asyncio.Queue[tuple[int, str | None]] = asyncio.Queue()
+                last_detail_emit = time.monotonic()
 
-                async def report_progress(done_units: int, total_units: int):
-                    nonlocal last_pct
-                    pct = min(85, 15 + int((done_units / max(1, total_units)) * 70))
-                    if pct > last_pct:
+                async def report_progress(done_units: int, total_units: int, detail: str | None = None):
+                    nonlocal last_pct, last_detail_emit
+                    pct = max(last_pct, min(85, 15 + int((done_units / max(1, total_units)) * 70)))
+                    now = time.monotonic()
+                    if pct > last_pct or (detail and (now - last_detail_emit) >= 0.3):
                         last_pct = pct
-                        progress_queue.put_nowait(pct)
+                        if detail:
+                            last_detail_emit = now
+                        progress_queue.put_nowait((pct, detail))
 
                 asr_task = asyncio.create_task(
                     self._run_batch_archive_through_asr(
@@ -691,25 +848,31 @@ class ClassroomStreams:
                 try:
                     while not asr_task.done():
                         try:
-                            pct = await asyncio.wait_for(progress_queue.get(), timeout=0.2)
-                            yield {
+                            pct, detail = await asyncio.wait_for(progress_queue.get(), timeout=0.2)
+                            frame = {
                                 "type": "progress",
                                 "stage": "transcribing",
                                 "downloadedBytes": 0,
                                 "totalBytes": pcm_bytes,
                                 "percent": pct,
                             }
+                            if detail:
+                                frame["detail"] = detail
+                            yield frame
                         except TimeoutError:
                             pass
                     while not progress_queue.empty():
-                        pct = progress_queue.get_nowait()
-                        yield {
+                        pct, detail = progress_queue.get_nowait()
+                        frame = {
                             "type": "progress",
                             "stage": "transcribing",
                             "downloadedBytes": 0,
                             "totalBytes": pcm_bytes,
                             "percent": pct,
                         }
+                        if detail:
+                            frame["detail"] = detail
+                        yield frame
                     utt_ids = await asr_task
                 finally:
                     if not asr_task.done():

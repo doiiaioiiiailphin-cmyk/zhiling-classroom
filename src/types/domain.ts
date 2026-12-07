@@ -233,6 +233,7 @@ export interface AudioImportProgress {
   downloadedBytes: number;
   totalBytes: number;
   percent: number;
+  detail?: string;
 }
 
 export interface ChatWorkflowStep {
@@ -486,12 +487,24 @@ export interface LocalAsrModelStatus {
   supportsHotwords: boolean;
 }
 
+export interface LocalAsrGpuStatus {
+  gpuDetected: boolean;
+  gpuName: string;
+  gpuVramMb: number;
+  cudaProviderCompiled: boolean;
+  cudaRuntimeReady: boolean;
+  missingCudaDlls: string[];
+  cudaDllDirs: string[];
+  activeProvider: 'cuda' | 'cpu';
+}
+
 export interface LocalAsrCatalogStatus {
   sherpaAvailable: boolean;
   preferredBaseDir: string;
   drives: LocalAsrDriveInfo[];
   models: LocalAsrModelStatus[];
   addons: LocalAsrModelStatus[];
+  gpu?: LocalAsrGpuStatus;
 }
 
 // WebSocket 实时事件消息定义（后端推送给前端）

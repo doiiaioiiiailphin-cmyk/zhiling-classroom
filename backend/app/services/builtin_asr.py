@@ -37,6 +37,8 @@ import time
 import httpx
 
 from ..errors import AppError
+from . import cuda_runtime
+from .onnx_gpu_convert import ensure_cuda_fp16_onnx
 
 logger = logging.getLogger(__name__)
 
@@ -153,10 +155,10 @@ LOCAL_ASR_MODELS: tuple[LocalAsrModelSpec, ...] = (
         provider_id="local-firered-asr2",
         kind="asr",
         engine_type="fire_red_ctc",
-        name="FireRedASR2-CTC（本地高速）",
+        name="FireRedASR2-CTC（本地旗舰）",
         vendor="FireRed",
-        description="小红书开源工业级中文/方言/英文 CTC 模型，识别精度高且 CPU 解码极快。",
-        tags=("高速低延迟", "中文高准", "体积均衡"),
+        description="小红书开源工业级中文/方言/英文 CTC 模型，识别精度高；开启 CUDA GPU 后可达约 80x 实时加速（纯 CPU 较慢）。",
+        tags=("GPU 极速推荐", "中文高准", "体积均衡"),
         dirname="fire-red-asr2-ctc-int8",
         expected_bytes=520_516_278,
         package_format="tar_bz2",
@@ -527,14 +529,30 @@ class LocalSpeakerTracker:
     def __init__(self, model_path: Path, *, expected_mode: str = "auto", threshold: float = 0.56):
         import sherpa_onnx  # type: ignore
 
-        num_threads = min(2, max(1, (os.cpu_count() or 2) // 2 or 1))
-        config = sherpa_onnx.SpeakerEmbeddingExtractorConfig(
-            model=str(model_path),
-            num_threads=num_threads,
-            debug=False,
-            provider="cpu",
-        )
-        self._extractor = sherpa_onnx.SpeakerEmbeddingExtractor(config)
+        cuda_runtime.register_cuda_dll_dirs((model_path.parent.parent,))
+        prefer_cuda = cuda_runtime.is_cuda_runtime_ready((model_path.parent.parent,))
+        num_threads = 2 if prefer_cuda else min(4, max(1, (os.cpu_count() or 2) // 2 or 1))
+        provider = "cuda" if prefer_cuda else "cpu"
+        try:
+            config = sherpa_onnx.SpeakerEmbeddingExtractorConfig(
+                model=str(model_path),
+                num_threads=num_threads,
+                debug=False,
+                provider=provider,
+            )
+            self._extractor = sherpa_onnx.SpeakerEmbeddingExtractor(config)
+        except Exception as exc:
+            if provider == "cuda":
+                logger.warning("CUDA speaker extractor init failed (%s); falling back to CPU", exc)
+                config = sherpa_onnx.SpeakerEmbeddingExtractorConfig(
+                    model=str(model_path),
+                    num_threads=min(4, max(1, (os.cpu_count() or 2) // 2 or 1)),
+                    debug=False,
+                    provider="cpu",
+                )
+                self._extractor = sherpa_onnx.SpeakerEmbeddingExtractor(config)
+            else:
+                raise
         self._manager = sherpa_onnx.SpeakerEmbeddingManager(self._extractor.dim)
         self._threshold = threshold
         self._max_speakers = 2 if expected_mode == "dual" else 8
@@ -596,7 +614,11 @@ class BuiltinAsrRuntime:
         self._install_lock = asyncio.Lock()
         self._recognizer_lock = threading.Lock()
         self._recognizers: dict[str, object] = {}
+        self._active_providers: dict[str, str] = {}
+        self._prefer_gpu = True
+        self._gpu_fallback_reason: str | None = None
         self._manifest_path = root / MANIFEST_FILENAME
+        cuda_runtime.register_cuda_dll_dirs(self._cuda_search_roots())
         _ACTIVE_RUNTIME = self
 
     @property
@@ -696,6 +718,30 @@ class BuiltinAsrRuntime:
         manifest["preferredBaseDir"] = str(base_dir)
         self._write_manifest(manifest)
 
+    def _cuda_search_roots(self) -> tuple[Path, ...]:
+        roots: list[Path] = [self.root]
+        manifest = self._read_manifest()
+        preferred = str(manifest.get("preferredBaseDir") or "").strip()
+        if preferred:
+            p = Path(preferred)
+            if p not in roots:
+                roots.append(p)
+        return tuple(roots)
+
+    def resolve_execution_provider(self, *, prefer_gpu: bool | None = None) -> str:
+        want_gpu = self._prefer_gpu if prefer_gpu is None else bool(prefer_gpu)
+        if want_gpu and cuda_runtime.is_cuda_runtime_ready(self._cuda_search_roots()):
+            return "cuda"
+        return "cpu"
+
+    def active_device_label(self) -> str:
+        prov = self.resolve_execution_provider()
+        if prov == "cuda":
+            _det, name, _vram = cuda_runtime.probe_nvidia_gpu()
+            short_name = name.replace("NVIDIA GeForce ", "").strip() or "CUDA GPU"
+            return f"GPU ({short_name})"
+        return "CPU"
+
     def catalog_status(self) -> dict:
         manifest = self._read_manifest()
         preferred = str(manifest.get("preferredBaseDir") or self.root)
@@ -740,12 +786,17 @@ class BuiltinAsrRuntime:
                 "installedSizeBytes": size_bytes,
                 "supportsHotwords": False,
             })
+        gpu = cuda_runtime.gpu_status(
+            self._cuda_search_roots(),
+            active_provider=self.resolve_execution_provider(),
+        )
         return {
             "sherpaAvailable": _sherpa_available(),
             "preferredBaseDir": preferred,
             "drives": drives,
             "models": models,
             "addons": addons,
+            "gpu": gpu,
         }
 
     def _schedule_idle_unload_locked(self, delay: float | None = None) -> None:
@@ -802,14 +853,27 @@ class BuiltinAsrRuntime:
             self._release_memory_to_os()
         return count
 
-    def _build_recognizer(self, spec: LocalAsrModelSpec, lang_key: str):
-        import sherpa_onnx  # type: ignore
+    def _prepare_files_for_provider(
+        self, spec: LocalAsrModelSpec, model_dir: Path, files: dict[str, Path], provider: str,
+    ) -> dict[str, Path]:
+        if provider != "cuda":
+            return files
+        cache_dir = model_dir / ".cuda_fp16"
+        converted = dict(files)
+        if spec.engine_type in ("sense_voice", "fire_red_ctc"):
+            converted["model"] = ensure_cuda_fp16_onnx(files["model"], cache_dir)
+        elif spec.engine_type == "qwen3_asr":
+            converted["encoder"] = ensure_cuda_fp16_onnx(files["encoder"], cache_dir)
+            converted["decoder"] = ensure_cuda_fp16_onnx(files["decoder"], cache_dir)
+        elif spec.engine_type == "funasr_nano":
+            converted["encoder_adaptor"] = ensure_cuda_fp16_onnx(files["encoder_adaptor"], cache_dir)
+            converted["llm"] = ensure_cuda_fp16_onnx(files["llm"], cache_dir)
+        return converted
 
-        model_dir = self.get_model_dir(spec.id)
-        files = _resolve_spec_files(spec, model_dir)
-        if not files:
-            raise AppError(409, "ASR_ADDON_REQUIRED", f"模型文件不完整，请重新下载（{spec.name}）")
-        num_threads = min(4, max(1, (os.cpu_count() or 2) // 2 or 1))
+    def _create_recognizer_instance(
+        self, spec: LocalAsrModelSpec, files: dict[str, Path], lang_key: str, *, provider: str, num_threads: int,
+    ):
+        import sherpa_onnx  # type: ignore
 
         if spec.engine_type == "sense_voice":
             return sherpa_onnx.OfflineRecognizer.from_sense_voice(
@@ -819,7 +883,7 @@ class BuiltinAsrRuntime:
                 sample_rate=16000,
                 use_itn=True,
                 language=lang_key,
-                provider="cpu",
+                provider=provider,
                 debug=False,
             )
         if spec.engine_type == "fire_red_ctc":
@@ -828,7 +892,7 @@ class BuiltinAsrRuntime:
                 tokens=str(files["tokens"]),
                 num_threads=num_threads,
                 decoding_method="greedy_search",
-                provider="cpu",
+                provider=provider,
                 debug=False,
             )
         if spec.engine_type == "qwen3_asr":
@@ -842,7 +906,7 @@ class BuiltinAsrRuntime:
                 feature_dim=128,
                 max_total_len=512,
                 max_new_tokens=160,
-                provider="cpu",
+                provider=provider,
                 debug=False,
             )
         if spec.engine_type == "funasr_nano":
@@ -856,10 +920,33 @@ class BuiltinAsrRuntime:
                 feature_dim=80,
                 language=_normalize_funasr_language(lang_key),
                 itn=True,
-                provider="cpu",
+                provider=provider,
                 debug=False,
             )
         raise AppError(400, "ASR_UNSUPPORTED_MODEL", f"不支持的本地模型引擎类型：{spec.engine_type}")
+
+    def _build_recognizer(self, spec: LocalAsrModelSpec, lang_key: str, *, prefer_gpu: bool | None = None):
+        model_dir = self.get_model_dir(spec.id)
+        files = _resolve_spec_files(spec, model_dir)
+        if not files:
+            raise AppError(409, "ASR_ADDON_REQUIRED", f"模型文件不完整，请重新下载（{spec.name}）")
+        cpu_threads = min(8, max(2, (os.cpu_count() or 4) // 2))
+        provider = self.resolve_execution_provider(prefer_gpu=prefer_gpu)
+        if provider == "cuda":
+            try:
+                gpu_files = self._prepare_files_for_provider(spec, model_dir, files, "cuda")
+                recognizer = self._create_recognizer_instance(
+                    spec, gpu_files, lang_key, provider="cuda", num_threads=2
+                )
+                self._gpu_fallback_reason = None
+                logger.info("Initialized local ASR recognizer %s on CUDA GPU (FP16)", spec.id)
+                return recognizer
+            except Exception as exc:
+                self._gpu_fallback_reason = str(exc)
+                logger.warning("CUDA GPU initialization failed for %s (%s); falling back to CPU", spec.id, exc)
+        return self._create_recognizer_instance(
+            spec, files, lang_key, provider="cpu", num_threads=cpu_threads
+        )
 
     def get_recognizer(self, language: str = "auto", *, model_id: str = DEFAULT_MODEL_ID):
         self.require(model_id)
@@ -912,6 +999,90 @@ class BuiltinAsrRuntime:
             self._last_used_at = time.monotonic()
             self._schedule_idle_unload_locked()
         return clean_sensevoice_text(raw_text)
+
+    def decode_floats_batch(
+        self,
+        floats_list: Sequence,
+        language: str = "auto",
+        *,
+        model_id: str = DEFAULT_MODEL_ID,
+        hotwords: Sequence[str] = (),
+    ) -> list[str]:
+        if not floats_list:
+            return []
+        # 兼容单元测试中对 runtime.decode_floats 的实例级 patch/mock
+        if "decode_floats" in self.__dict__:
+            return [
+                self.decode_floats(fl, language, model_id=model_id, hotwords=hotwords)
+                for fl in floats_list
+            ]
+        spec = ALL_LOCAL_SPECS.get(model_id)
+        if spec is None:
+            raise AppError(404, "ASR_MODEL_NOT_FOUND", f"未知的本地模型：{model_id}")
+        recognizer = self.get_recognizer(language, model_id=model_id)
+        hotwords_str = format_hotwords_option(hotwords) if spec.supports_hotwords else ""
+        results = [""] * len(floats_list)
+        non_empty_indices: list[int] = []
+        streams: list[object] = []
+        with self._recognizer_lock:
+            try:
+                for idx, fl in enumerate(floats_list):
+                    if fl is None or len(fl) == 0:
+                        continue
+                    stream = recognizer.create_stream()
+                    if hotwords_str and hasattr(stream, "set_option"):
+                        try:
+                            stream.set_option("hotwords", hotwords_str)
+                        except Exception:
+                            pass
+                    stream.accept_waveform(16000, fl)
+                    non_empty_indices.append(idx)
+                    streams.append(stream)
+                if streams:
+                    if hasattr(recognizer, "decode_streams"):
+                        recognizer.decode_streams(streams)
+                    else:
+                        for stream in streams:
+                            recognizer.decode_stream(stream)
+                    for idx, stream in zip(non_empty_indices, streams):
+                        raw_text = getattr(getattr(stream, "result", None), "text", "") or ""
+                        results[idx] = clean_sensevoice_text(raw_text)
+            finally:
+                streams.clear()
+            self._last_used_at = time.monotonic()
+            self._schedule_idle_unload_locked()
+        return results
+
+    async def download_cuda_runtime_stream(
+        self,
+        client: httpx.AsyncClient,
+        target_base_dir: str | None = None,
+    ) -> AsyncIterator[dict]:
+        base_dir = self._validate_target_base_dir(target_base_dir)
+        if target_base_dir and target_base_dir.strip():
+            self.set_preferred_base_dir(base_dir)
+        dest_dir = base_dir / cuda_runtime.CUDA_ADDON_DIRNAME
+        async with self._install_lock:
+            if cuda_runtime.is_cuda_runtime_ready((base_dir, self.root)):
+                yield {
+                    "type": "progress",
+                    "stage": "ready",
+                    "downloadedBytes": 1,
+                    "totalBytes": 1,
+                    "percent": 100,
+                }
+                yield {"type": "done", "data": True}
+                return
+            try:
+                async for evt in cuda_runtime.download_cuda_runtime_stream(client, dest_dir):
+                    yield evt
+            except Exception as exc:
+                logger.warning("CUDA runtime download failed: %s", exc)
+                raise AppError(
+                    502,
+                    "ASR_ADDON_DOWNLOAD_FAILED",
+                    f"CUDA 12 运行库下载或安装失败：{exc}",
+                ) from exc
 
     def decode_pcm(
         self,

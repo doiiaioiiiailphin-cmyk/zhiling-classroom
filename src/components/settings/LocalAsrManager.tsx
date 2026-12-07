@@ -1,10 +1,11 @@
 import React, { useState } from 'react';
-import { Check, Download, HardDrive, Loader2, Trash2 } from 'lucide-react';
+import { Check, Cpu, Download, HardDrive, Loader2, Trash2, Zap } from 'lucide-react';
 import { api } from '../../services/api';
 import { useAppStore } from '../../store/useAppStore';
 import type {
   LocalAsrCatalogStatus,
   LocalAsrModelStatus,
+  OpenCodeDownloadProgress,
 } from '../../types/domain';
 import { ProviderIcon } from '../icons/ProviderIcons';
 import { Switch } from '../ui/Switch';
@@ -41,6 +42,26 @@ export const LocalAsrManager: React.FC<LocalAsrManagerProps> = ({
   const localAsrDownloads = useAppStore((s) => s.localAsrDownloads);
   const startLocalAsrModelDownload = useAppStore((s) => s.startLocalAsrModelDownload);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [cudaInstalling, setCudaInstalling] = useState(false);
+  const [cudaProgress, setCudaProgress] = useState<OpenCodeDownloadProgress | null>(null);
+
+  const handleInstallCuda = async () => {
+    if (cudaInstalling) return;
+    setCudaInstalling(true);
+    setCudaProgress({ stage: 'connecting', downloadedBytes: 0, totalBytes: 420_000_000, percent: 0 });
+    try {
+      await api.streamInstallCudaRuntime(selectedDriveDir || undefined, (p) => {
+        setCudaProgress(p);
+      });
+      const updated = await api.getLocalAsrCatalog();
+      onCatalogChange(updated);
+      showNotice('info', 'CUDA 12 GPU 加速库安装完成，本地语音模型已默认启用 GPU 加速');
+    } catch (err) {
+      showNotice('error', err instanceof Error ? err.message : '安装 CUDA 运行库失败');
+    } finally {
+      setCudaInstalling(false);
+    }
+  };
 
   const handleDownload = async (item: LocalAsrModelStatus) => {
     await startLocalAsrModelDownload(item, selectedDriveDir || undefined);
@@ -111,6 +132,92 @@ export const LocalAsrManager: React.FC<LocalAsrManagerProps> = ({
 
   return (
     <div className="space-y-5">
+      {/* 0. CUDA GPU 硬件加速状态 */}
+      {catalog.gpu && catalog.gpu.gpuDetected && (
+        <div
+          className={`rounded-xl border p-3.5 space-y-2 ${
+            catalog.gpu.cudaRuntimeReady
+              ? 'border-[#B7DFC6] bg-[#F2FBF5]'
+              : 'border-[#BEDAFF] bg-[#F5F8FF]'
+          }`}
+        >
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <div
+                className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 mt-0.5 ${
+                  catalog.gpu.cudaRuntimeReady
+                    ? 'bg-[#16A34A] text-white'
+                    : 'bg-[#1456F0] text-white'
+                }`}
+              >
+                {catalog.gpu.cudaRuntimeReady ? (
+                  <Zap className="w-4 h-4" />
+                ) : (
+                  <Cpu className="w-4 h-4" />
+                )}
+              </div>
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-[14px] font-semibold text-[#1F2329]">
+                    {catalog.gpu.cudaRuntimeReady
+                      ? 'CUDA GPU 加速已默认开启'
+                      : '检测到 NVIDIA 独立显卡'}
+                  </span>
+                  <span className="px-1.5 py-0.5 rounded bg-white/80 border border-black/10 text-[12px] font-medium text-[#1F2329]">
+                    {catalog.gpu.gpuName}
+                    {catalog.gpu.gpuVramMb > 0
+                      ? ` (${Math.round(catalog.gpu.gpuVramMb / 1024)} GB)`
+                      : ''}
+                  </span>
+                </div>
+                <p className="text-[13px] text-[#4E5969] mt-0.5">
+                  {catalog.gpu.cudaRuntimeReady
+                    ? '所有本地语音模型（FireRedASR2 / SenseVoice / Qwen3-ASR / FunASR-Nano）自动以 Tensor Core FP16 运行在显卡上，最高提速 20x+。'
+                    : catalog.gpu.cudaProviderCompiled
+                      ? '安装轻量 CUDA 12 运行库后即可把本地语音模型自动切换至显卡 FP16 推理，无需重新下载模型。'
+                      : '当前离线引擎安装包仅包含 CPU 后端，请升级包含 CUDA 支持的 Windows 客户端。'}
+                </p>
+              </div>
+            </div>
+
+            {!catalog.gpu.cudaRuntimeReady && catalog.gpu.cudaProviderCompiled && (
+              <button
+                type="button"
+                disabled={cudaInstalling}
+                onClick={() => void handleInstallCuda()}
+                className="h-8 px-3 rounded-lg bg-[#1456F0] text-white text-[13px] font-medium hover:bg-[#3370FF] disabled:opacity-50 inline-flex items-center gap-1.5 shrink-0 transition-colors cursor-pointer"
+              >
+                {cudaInstalling ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Download className="w-3.5 h-3.5" />
+                )}
+                <span>{cudaInstalling ? '安装中' : '开启 GPU 加速'}</span>
+              </button>
+            )}
+          </div>
+
+          {cudaInstalling && cudaProgress && (
+            <div className="space-y-1 pt-1">
+              <div className="flex items-center justify-between text-[12px] text-[#1456F0] tabular-nums">
+                <span>
+                  {cudaProgress.stage === 'verifying'
+                    ? '正在解压并验证 CUDA 12 / cuDNN 9 DLL...'
+                    : '正在下载 CUDA 12 加速运行库...'}
+                </span>
+                <span>{cudaProgress.percent}%</span>
+              </div>
+              <div className="h-1.5 w-full rounded-full bg-[#DCE8FF] overflow-hidden">
+                <div
+                  className="h-full rounded-full bg-[#1456F0] transition-[width] duration-200"
+                  style={{ width: `${Math.min(100, Math.max(0, cudaProgress.percent))}%` }}
+                />
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* 1. 磁盘存储位置选择 */}
       <div className="space-y-2.5 pt-1">
         <div className="flex items-center justify-between gap-2">

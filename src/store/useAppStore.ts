@@ -5,6 +5,7 @@ let nextChatDraftPrefillSeq = 0;
 let nextAudioSeekSeq = 0;
 let nextStickyNoteJumpSeq = 0;
 let activeChatAbortController: AbortController | null = null;
+let activeAudioImportAbortController: AbortController | null = null;
 const activeMediaAbortControllers = new Map<string, AbortController>();
 import { resolveLocalAsrModelId } from '../constants/providers';
 import { AddonDownloadCancelled, api, ApiRequestError, IS_MOCK_MODE } from '../services/api';
@@ -367,6 +368,7 @@ interface AppStoreState {
     localFile: { path: string; name: string; size: number },
     title: string
   ) => Promise<void>;
+  cancelAudioImport: () => void;
 
   ensureBuiltinAsrReady: () => Promise<boolean>;
   confirmAddonDownload: (targetBaseDir?: string) => Promise<void>;
@@ -616,8 +618,13 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     fileName: string,
     finalTitle: string,
     totalBytes: number,
-    execute: (onProgress: (p: AudioImportProgress) => void) => Promise<SessionWorkspacePayload>
+    execute: (
+      onProgress: (p: AudioImportProgress) => void,
+      signal: AbortSignal
+    ) => Promise<SessionWorkspacePayload>
   ): Promise<void> => {
+    const controller = new AbortController();
+    activeAudioImportAbortController = controller;
     set({
       audioImportState: {
         running: true,
@@ -665,11 +672,11 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           id: 'audio-import',
           kind: 'audio-import',
           title: `导入音视频 · ${finalTitle}`,
-          detail: describeImportStage(p.stage),
+          detail: p.detail || describeImportStage(p.stage),
           status: 'running',
           percent: p.percent,
         });
-      });
+      }, controller.signal);
 
       const wasModalOpen = get().importAudioModalOpen;
       set({
@@ -729,7 +736,9 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         );
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '导入音视频文件失败';
+      const isAbort =
+        controller.signal.aborted ||
+        (err instanceof DOMException && err.name === 'AbortError');
       set({
         audioImportState: {
           running: false,
@@ -738,6 +747,12 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           progress: null,
         },
       });
+      if (isAbort) {
+        removeBackgroundTask('audio-import');
+        showNotice('info', '已取消音视频导入');
+        return;
+      }
+      const msg = err instanceof Error ? err.message : '导入音视频文件失败';
       upsertBackgroundTask({
         id: 'audio-import',
         kind: 'audio-import',
@@ -746,6 +761,10 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         status: 'error',
       });
       showNotice('error', msg);
+    } finally {
+      if (activeAudioImportAbortController === controller) {
+        activeAudioImportAbortController = null;
+      }
     }
   };
 
@@ -1079,6 +1098,13 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     },
 
     cancelBackgroundTask: (id) => {
+      if (id === 'audio-import' && activeAudioImportAbortController) {
+        activeAudioImportAbortController.abort();
+        activeAudioImportAbortController = null;
+        removeBackgroundTask('audio-import');
+        showNotice('info', '已取消音视频导入');
+        return;
+      }
       const controller = activeMediaAbortControllers.get(id);
       if (controller) {
         controller.abort();
@@ -3220,6 +3246,13 @@ export const useAppStore = create<AppStoreState>((set, get) => {
 
     setImportAudioModalOpen: (open) => set({ importAudioModalOpen: open }),
 
+    cancelAudioImport: () => {
+      if (activeAudioImportAbortController) {
+        activeAudioImportAbortController.abort();
+        activeAudioImportAbortController = null;
+      }
+    },
+
     startBackgroundAudioImport: async (file, rawTitle) => {
       if (get().audioImportState.running) return;
       const finalTitle = rawTitle.trim() || file.name.replace(/\.[^.]+$/, '') || '导入课堂';
@@ -3227,7 +3260,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         file.name,
         finalTitle,
         file.size,
-        async (onProgress) => {
+        async (onProgress, signal) => {
           upsertBackgroundTask({
             id: 'audio-import',
             kind: 'audio-import',
@@ -3237,6 +3270,9 @@ export const useAppStore = create<AppStoreState>((set, get) => {
             percent: 4,
           });
           const prepared = await transcodeTo16kWavInBrowser(file);
+          if (signal.aborted) {
+            throw new DOMException('Aborted', 'AbortError');
+          }
           set((state) => ({
             audioImportState: {
               ...state.audioImportState,
@@ -3263,7 +3299,9 @@ export const useAppStore = create<AppStoreState>((set, get) => {
               title: finalTitle,
               folderId: get().currentFolderId,
             },
-            onProgress
+            onProgress,
+            undefined,
+            signal
           );
         }
       );
@@ -3277,7 +3315,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         localFile.name,
         finalTitle,
         localFile.size,
-        async (onProgress) => {
+        async (onProgress, signal) => {
           upsertBackgroundTask({
             id: 'audio-import',
             kind: 'audio-import',
@@ -3294,7 +3332,9 @@ export const useAppStore = create<AppStoreState>((set, get) => {
               title: finalTitle,
               folderId: get().currentFolderId,
             },
-            onProgress
+            onProgress,
+            undefined,
+            signal
           );
         }
       );

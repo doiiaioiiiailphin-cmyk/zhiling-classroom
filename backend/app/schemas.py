@@ -570,12 +570,24 @@ class LocalAsrModelStatus(WireModel):
     supports_hotwords: bool = False
 
 
+class LocalAsrGpuStatus(WireModel):
+    gpu_detected: bool = False
+    gpu_name: str = ""
+    gpu_vram_mb: int = 0
+    cuda_provider_compiled: bool = False
+    cuda_runtime_ready: bool = False
+    missing_cuda_dlls: list[str] = Field(default_factory=list)
+    cuda_dll_dirs: list[str] = Field(default_factory=list)
+    active_provider: Literal["cuda", "cpu"] = "cpu"
+
+
 class LocalAsrCatalogStatus(WireModel):
     sherpa_available: bool
     preferred_base_dir: str
     drives: list[LocalAsrDriveInfo]
     models: list[LocalAsrModelStatus]
     addons: list[LocalAsrModelStatus]
+    gpu: LocalAsrGpuStatus | None = None
 
 
 class LocalAsrDownloadRequest(WireModel):

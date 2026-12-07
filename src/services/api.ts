@@ -132,6 +132,7 @@ type SseServerFrame<T> =
       downloadedBytes: number;
       totalBytes: number;
       percent: number;
+      detail?: string;
       speedBytesPerSec?: number;
       message?: string;
     }
@@ -255,6 +256,7 @@ async function consumeAudioImportSse(
         downloadedBytes: parsed.downloadedBytes,
         totalBytes: parsed.totalBytes,
         percent: parsed.percent,
+        ...(parsed.detail ? { detail: parsed.detail } : {}),
       });
     } else if (parsed.type === 'opencode-required') {
       onOpenCodeRequired?.();
@@ -655,7 +657,8 @@ export const api = {
     file: Blob,
     options: { fileName: string; title?: string; folderId?: string | null },
     onProgress?: (progress: AudioImportProgress) => void,
-    onOpenCodeRequired?: () => void
+    onOpenCodeRequired?: () => void,
+    signal?: AbortSignal
   ): Promise<SessionWorkspacePayload> {
     if (IS_MOCK_MODE) {
       return mockAdapter.streamImportAudio(file, options, onProgress);
@@ -673,6 +676,7 @@ export const api = {
           Accept: 'text/event-stream',
         },
         body: file,
+        signal,
       }
     );
     return consumeAudioImportSse(response, onProgress, onOpenCodeRequired);
@@ -687,7 +691,8 @@ export const api = {
       folderId?: string | null;
     },
     onProgress?: (progress: AudioImportProgress) => void,
-    onOpenCodeRequired?: () => void
+    onOpenCodeRequired?: () => void,
+    signal?: AbortSignal
   ): Promise<SessionWorkspacePayload> {
     if (IS_MOCK_MODE) {
       const dummy = new Blob([new Uint8Array(Math.min(1024, options.sizeBytes ?? 1024))]);
@@ -712,6 +717,7 @@ export const api = {
         title: options.title?.trim() || undefined,
         folderId: options.folderId || undefined,
       }),
+      signal,
     });
     return consumeAudioImportSse(response, onProgress, onOpenCodeRequired);
   },
@@ -992,6 +998,29 @@ export const api = {
       {
         confirmed: true,
         modelId,
+        ...(targetBaseDir ? { targetBaseDir } : {}),
+      },
+      (frame) => {
+        if (frame.type === 'progress') {
+          onProgress?.({
+            stage: frame.stage as OpenCodeDownloadProgress['stage'],
+            downloadedBytes: frame.downloadedBytes,
+            totalBytes: frame.totalBytes,
+            percent: frame.percent,
+          });
+        }
+      }
+    );
+  },
+
+  streamInstallCudaRuntime(
+    targetBaseDir?: string,
+    onProgress?: (progress: OpenCodeDownloadProgress) => void
+  ): Promise<boolean> {
+    return requestSse<boolean>(
+      '/addons/builtin-free-asr/cuda/download/stream',
+      {
+        confirmed: true,
         ...(targetBaseDir ? { targetBaseDir } : {}),
       },
       (frame) => {
