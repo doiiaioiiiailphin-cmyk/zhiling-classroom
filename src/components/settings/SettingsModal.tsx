@@ -952,6 +952,13 @@ export const SettingsModal: React.FC = () => {
                   enablePostSegmentRefinement: checked,
                 }))
               }
+              enableLocalAsrGpu={settings.enableLocalAsrGpu ?? true}
+              onToggleLocalAsrGpu={(checked) =>
+                void updateSettings((prev) => ({
+                  ...prev,
+                  enableLocalAsrGpu: checked,
+                }))
+              }
             />
           ) : (
             <section className="space-y-2">
@@ -2176,6 +2183,13 @@ export const SettingsModal: React.FC = () => {
                         void updateSettings((prev) => ({
                           ...prev,
                           enablePostSegmentRefinement: checked,
+                        }))
+                      }
+                      enableLocalAsrGpu={settings.enableLocalAsrGpu ?? true}
+                      onToggleLocalAsrGpu={(checked) =>
+                        void updateSettings((prev) => ({
+                          ...prev,
+                          enableLocalAsrGpu: checked,
                         }))
                       }
                     />

@@ -95,7 +95,7 @@ export const BackgroundTaskDock: React.FC = () => {
             className="h-7 px-2.5 rounded-lg bg-[#EBF2FF] hover:bg-[#DCE8FF] text-[#1456F0] text-[12px] font-medium inline-flex items-center gap-1 shrink-0 transition-colors cursor-pointer"
           >
             <span>
-              {primaryTask.kind === 'audio-import' && primaryTask.status === 'completed'
+              {primaryTask.kind === 'audio-import' && primaryTask.sessionId
                 ? '进入课堂'
                 : primaryTask.status === 'completed' && primaryTask.mediaJobId
                   ? '保存'

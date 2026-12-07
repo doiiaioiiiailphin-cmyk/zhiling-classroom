@@ -15,6 +15,11 @@ import logging
 from pathlib import Path
 import time
 
+try:
+    import numpy as _np  # type: ignore
+except ImportError:  # pragma: no cover
+    _np = None
+
 from ...errors import AppError
 from ...services.audio import WAV_HEADER
 from ...services.builtin_asr import (
@@ -77,13 +82,24 @@ def _segment_pcm_energy(pcm: bytes) -> list[tuple[bytes | None, object | None, i
     speech_ms = 0
     silence_ms = 0
     step = BYTES_PER_MS * 20
+    full_frames = len(pcm) // step
+    usable = full_frames * step
 
-    for pos in range(0, len(pcm), step):
-        chunk = pcm[pos:pos + step]
-        if not chunk:
-            continue
-        chunk_ms = max(1, len(chunk) // BYTES_PER_MS)
-        has_voice = pcm_has_speech(chunk)
+    if _np is not None and full_frames > 0:
+        frame_samples = _SAMPLES_PER_MS * 20
+        arr = _np.frombuffer(pcm, dtype="<i2", count=full_frames * frame_samples).reshape(
+            full_frames, frame_samples
+        )
+        voice_flags: list[bool] = (
+            _np.abs(arr.astype(_np.int32)).sum(axis=1) >= frame_samples * 150
+        ).tolist()
+    else:
+        voice_flags = [pcm_has_speech(pcm[pos : pos + step]) for pos in range(0, usable, step)]
+
+    for frame_idx, has_voice in enumerate(voice_flags):
+        pos = frame_idx * step
+        chunk = pcm[pos : pos + step]
+        chunk_ms = 20
         if not in_speech:
             if has_voice:
                 in_speech = True
@@ -123,6 +139,33 @@ def _segment_pcm_energy(pcm: bytes) -> list[tuple[bytes | None, object | None, i
             in_speech = False
             speech_ms = 0
             silence_ms = 0
+
+    if usable < len(pcm):
+        chunk = pcm[usable:]
+        chunk_ms = max(1, len(chunk) // BYTES_PER_MS)
+        has_voice = pcm_has_speech(chunk)
+        if not in_speech:
+            if has_voice:
+                in_speech = True
+                pre_bytes = b"".join(pre_roll)
+                pre_roll.clear()
+                pre_ms = len(pre_bytes) // BYTES_PER_MS
+                segment_start_ms = max(0, cursor_ms - pre_ms)
+                speech_buf.clear()
+                speech_buf.extend(pre_bytes)
+                speech_buf.extend(chunk)
+                speech_ms = chunk_ms
+                silence_ms = 0
+            else:
+                pre_roll.append(chunk)
+        else:
+            speech_buf.extend(chunk)
+            if has_voice:
+                speech_ms += chunk_ms
+                silence_ms = 0
+            else:
+                silence_ms += chunk_ms
+        cursor_ms += chunk_ms
 
     if in_speech and speech_buf and speech_ms >= _MIN_SPEECH_MS:
         end_ms = max(segment_start_ms, cursor_ms - min(silence_ms, _ENDPOINT_SILENCE_MS))
@@ -205,53 +248,65 @@ def _segment_wav_archive_energy(archive_path: Path, on_progress=None) -> list[tu
     scanned_bytes = 0
     last_cb_bytes = 0
 
+    frame_samples = _SAMPLES_PER_MS * 20
     with archive_path.open("rb") as fh:
         fh.seek(WAV_HEADER.size)
         carry = b""
         while True:
-            block = fh.read(65_536)
+            block = fh.read(320_000)
             if not block:
                 break
             scanned_bytes += len(block)
             buf = carry + block if carry else block
-            usable = (len(buf) // step) * step
+            n_frames = len(buf) // step
+            usable = n_frames * step
             carry = buf[usable:]
-            for pos in range(0, usable, step):
-                chunk = buf[pos : pos + step]
-                chunk_ms = len(chunk) // BYTES_PER_MS
-                has_voice = pcm_has_speech(chunk)
-                if not in_speech:
-                    if has_voice:
-                        in_speech = True
-                        segment_start_ms = max(0, cursor_ms - min(pre_max_ms, pre_ms_avail))
-                        speech_ms = chunk_ms
-                        silence_ms = 0
-                        pre_ms_avail = 0
-                    else:
-                        pre_ms_avail = min(pre_max_ms, pre_ms_avail + chunk_ms)
-                    cursor_ms += chunk_ms
-                    continue
-
-                cursor_ms += chunk_ms
-                if has_voice:
-                    speech_ms += chunk_ms
-                    silence_ms = 0
+            if n_frames > 0:
+                if _np is not None:
+                    arr = _np.frombuffer(buf, dtype="<i2", count=n_frames * frame_samples).reshape(
+                        n_frames, frame_samples
+                    )
+                    voice_flags: list[bool] = (
+                        _np.abs(arr.astype(_np.int32)).sum(axis=1) >= frame_samples * 150
+                    ).tolist()
                 else:
-                    silence_ms += chunk_ms
+                    voice_flags = [
+                        pcm_has_speech(buf[pos : pos + step]) for pos in range(0, usable, step)
+                    ]
+                chunk_ms = 20
+                for has_voice in voice_flags:
+                    if not in_speech:
+                        if has_voice:
+                            in_speech = True
+                            segment_start_ms = max(0, cursor_ms - min(pre_max_ms, pre_ms_avail))
+                            speech_ms = chunk_ms
+                            silence_ms = 0
+                            pre_ms_avail = 0
+                        else:
+                            pre_ms_avail = min(pre_max_ms, pre_ms_avail + chunk_ms)
+                        cursor_ms += chunk_ms
+                        continue
 
-                utterance_ms = max(0, cursor_ms - segment_start_ms)
-                should_finalize = (
-                    silence_ms >= _ENDPOINT_SILENCE_MS
-                    or utterance_ms >= _HARD_MAX_UTTERANCE_MS
-                    or (utterance_ms >= _SOFT_MAX_UTTERANCE_MS and silence_ms >= _SOFT_SILENCE_MS)
-                )
-                if should_finalize:
-                    end_ms = max(segment_start_ms, cursor_ms - min(silence_ms, _ENDPOINT_SILENCE_MS))
-                    if speech_ms >= _MIN_SPEECH_MS and end_ms > segment_start_ms:
-                        segments.append((segment_start_ms, end_ms))
-                    in_speech = False
-                    speech_ms = 0
-                    silence_ms = 0
+                    cursor_ms += chunk_ms
+                    if has_voice:
+                        speech_ms += chunk_ms
+                        silence_ms = 0
+                    else:
+                        silence_ms += chunk_ms
+
+                    utterance_ms = max(0, cursor_ms - segment_start_ms)
+                    should_finalize = (
+                        silence_ms >= _ENDPOINT_SILENCE_MS
+                        or utterance_ms >= _HARD_MAX_UTTERANCE_MS
+                        or (utterance_ms >= _SOFT_MAX_UTTERANCE_MS and silence_ms >= _SOFT_SILENCE_MS)
+                    )
+                    if should_finalize:
+                        end_ms = max(segment_start_ms, cursor_ms - min(silence_ms, _ENDPOINT_SILENCE_MS))
+                        if speech_ms >= _MIN_SPEECH_MS and end_ms > segment_start_ms:
+                            segments.append((segment_start_ms, end_ms))
+                        in_speech = False
+                        speech_ms = 0
+                        silence_ms = 0
             if on_progress is not None and (scanned_bytes - last_cb_bytes >= 1_600_000 or scanned_bytes >= total_pcm):
                 last_cb_bytes = scanned_bytes
                 on_progress(min(scanned_bytes, total_pcm), total_pcm)
@@ -308,6 +363,7 @@ def segment_wav_archive_for_batch(
         if vad is not None:
             try:
                 vad_ranges: list[tuple[int, int]] = []
+                tail_arr = None
                 tail_floats: list[float] = []
                 read_bytes = 320_000  # 10s @ 16kHz int16 mono
                 with archive_path.open("rb") as fh:
@@ -324,26 +380,47 @@ def segment_wav_archive_for_batch(
                         if not usable:
                             continue
                         floats = pcm16le_to_floats(buf[:usable])
-                        float_list = _to_float_list(floats)
-                        if tail_floats:
-                            tail_floats.extend(float_list)
-                            combined = tail_floats
+                        if _np is not None and isinstance(floats, _np.ndarray):
+                            combined_arr = (
+                                _np.concatenate((tail_arr, floats))
+                                if (tail_arr is not None and tail_arr.size > 0)
+                                else floats
+                            )
+                            total_len = int(combined_arr.size)
+                            pos = 0
+                            while pos + _VAD_WINDOW_SIZE <= total_len:
+                                vad.accept_waveform(combined_arr[pos : pos + _VAD_WINDOW_SIZE])
+                                _drain_vad_ranges_into(vad, vad_ranges)
+                                pos += _VAD_WINDOW_SIZE
+                            tail_arr = combined_arr[pos:].copy() if pos < total_len else None
                         else:
-                            combined = float_list
-                        total_len = len(combined)
-                        pos = 0
-                        while pos + _VAD_WINDOW_SIZE <= total_len:
-                            vad.accept_waveform(combined[pos : pos + _VAD_WINDOW_SIZE])
-                            _drain_vad_ranges_into(vad, vad_ranges)
-                            pos += _VAD_WINDOW_SIZE
-                        tail_floats = list(combined[pos:]) if pos < total_len else []
+                            float_list = _to_float_list(floats)
+                            if tail_floats:
+                                tail_floats.extend(float_list)
+                                combined = tail_floats
+                            else:
+                                combined = float_list
+                            total_len = len(combined)
+                            pos = 0
+                            while pos + _VAD_WINDOW_SIZE <= total_len:
+                                vad.accept_waveform(combined[pos : pos + _VAD_WINDOW_SIZE])
+                                _drain_vad_ranges_into(vad, vad_ranges)
+                                pos += _VAD_WINDOW_SIZE
+                            tail_floats = list(combined[pos:]) if pos < total_len else []
                         if on_progress is not None and (
                             scanned_bytes - last_cb_bytes >= 1_600_000 or scanned_bytes >= total_pcm
                         ):
                             last_cb_bytes = scanned_bytes
                             on_progress(min(scanned_bytes, total_pcm), total_pcm)
 
-                if tail_floats:
+                if tail_arr is not None and tail_arr.size > 0 and _np is not None:
+                    if tail_arr.size < _VAD_WINDOW_SIZE:
+                        tail_arr = _np.pad(
+                            tail_arr, (0, _VAD_WINDOW_SIZE - tail_arr.size), mode="constant"
+                        )
+                    vad.accept_waveform(tail_arr[:_VAD_WINDOW_SIZE])
+                    _drain_vad_ranges_into(vad, vad_ranges)
+                elif tail_floats:
                     if len(tail_floats) < _VAD_WINDOW_SIZE:
                         tail_floats.extend([0.0] * (_VAD_WINDOW_SIZE - len(tail_floats)))
                     vad.accept_waveform(tail_floats[:_VAD_WINDOW_SIZE])

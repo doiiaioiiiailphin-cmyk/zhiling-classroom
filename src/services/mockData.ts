@@ -131,6 +131,7 @@ function buildDefaultSettings(): AppSettings {
     aec3PromptDismissed: false,
     enableDualChannelSpeakerSplit: true,
     enablePostSegmentRefinement: true,
+  enableLocalAsrGpu: true,
     globalHotwords: [],
     desktopHotkeys: {
       enabled: true,

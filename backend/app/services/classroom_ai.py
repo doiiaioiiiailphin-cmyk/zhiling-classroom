@@ -4,6 +4,7 @@ from collections import deque
 import json
 import logging
 import re
+import time
 
 from uuid import uuid4
 
@@ -693,6 +694,8 @@ class TranscriptPipeline:
         self.ai, self.repo, self.publish = ai, ai.repo, publish
         self.queues: dict[str, deque[str]] = {}
         self.workers: dict[str, asyncio.Task] = {}
+        self.batch_totals: dict[str, int] = {}
+        self.batch_started_at: dict[str, float] = {}
         self.refined_segments: set[str] = set()
         self.on_terms_updated: Callable[[str], Awaitable[None]] | None = None
 
@@ -728,6 +731,38 @@ class TranscriptPipeline:
             self.workers[session_id] = asyncio.create_task(self.worker(session_id))
         return True
 
+    def submit_many(self, session_id: str, utterance_ids: list[str]) -> int:
+        if not utterance_ids:
+            return 0
+        queue = self.queues.setdefault(session_id, deque())
+        queue.extend(utterance_ids)
+        prev_total = self.batch_totals.get(session_id, 0)
+        self.batch_totals[session_id] = max(prev_total + len(utterance_ids), len(queue))
+        self.batch_started_at.setdefault(session_id, time.monotonic())
+        if session_id not in self.workers:
+            self.workers[session_id] = asyncio.create_task(self.worker(session_id))
+        return len(utterance_ids)
+
+    def refining_status(self, session_id: str) -> dict | None:
+        total = self.batch_totals.get(session_id, 0)
+        queue = self.queues.get(session_id)
+        if total <= 0 or not queue:
+            return None
+        remaining = len(queue)
+        processed = max(0, total - remaining)
+        started = self.batch_started_at.get(session_id)
+        eta_s: int | None = None
+        if started is not None and processed > 0:
+            elapsed = time.monotonic() - started
+            if elapsed >= 0.5:
+                rate = processed / elapsed
+                if rate > 0:
+                    eta_s = max(1, int(round(remaining / rate)))
+        payload = {"total": total, "remaining": remaining, "processed": processed}
+        if eta_s is not None:
+            payload["etaSeconds"] = eta_s
+        return payload
+
     async def shutdown(self):
         if not self.workers:
             return
@@ -745,6 +780,33 @@ class TranscriptPipeline:
     ) -> list[str]:
         clear_text = True if settings is None else self.ai.is_feature_ready(settings, "sentenceCorrection")
         substantive: list[str] = []
+        if (
+            len(batch_ids) > 1
+            and "utterance_raw_and_segment" not in getattr(self.repo, "__dict__", {})
+            and hasattr(self.repo, "utterances_raw_and_segment_batch")
+        ):
+            info_map = await self.repo.utterances_raw_and_segment_batch(batch_ids)
+            filler_ids: list[str] = []
+            for uid in batch_ids:
+                info = info_map.get(uid)
+                if info is None:
+                    continue
+                raw_text, _ = info
+                if is_trivial_filler(raw_text):
+                    filler_ids.append(uid)
+                else:
+                    substantive.append(uid)
+            if filler_ids:
+                seg_map = await self.repo.mark_fillers_refined_batch(filler_ids, clear_text=clear_text)
+                if clear_text and session_id is not None:
+                    for uid in filler_ids:
+                        segment_id = seg_map.get(uid)
+                        if segment_id is not None:
+                            await self.publish(session_id, "utterance.corrected", CorrectedEvent(
+                                segment_id=segment_id, utterance_id=uid, refined_text="",
+                            ).wire())
+            return substantive
+
         for uid in batch_ids:
             info = await self.repo.utterance_raw_and_segment(uid)
             if info is None:
@@ -766,7 +828,7 @@ class TranscriptPipeline:
             while queue:
                 # 当队列中等待句子 >= 2 条时立即启用批量合并校对与并行提取，消除积压与并发断连
                 if len(queue) >= 2:
-                    raw_batch = [queue.popleft() for _ in range(min(12, len(queue)))]
+                    raw_batch = [queue.popleft() for _ in range(min(20, len(queue)))]
                     try:
                         settings = await self.ai.settings.get()
                         substantive = await self._filter_fillers(
@@ -779,6 +841,24 @@ class TranscriptPipeline:
                         await self.publish(session_id, "error", {
                             "code": "TRANSCRIPT_PROCESSING_FAILED", "message": "课堂转写的后处理遇到错误",
                         })
+                    total = self.batch_totals.get(session_id, 0)
+                    if total > 0:
+                        remaining = len(queue)
+                        processed = max(0, total - remaining)
+                        started = self.batch_started_at.get(session_id)
+                        eta_s: int | None = None
+                        if remaining == 0:
+                            eta_s = 0
+                        elif started is not None and processed > 0:
+                            elapsed = time.monotonic() - started
+                            if elapsed >= 0.5:
+                                rate = processed / elapsed
+                                if rate > 0:
+                                    eta_s = max(1, int(round(remaining / rate)))
+                        prog = {"total": total, "remaining": remaining, "processed": processed}
+                        if eta_s is not None:
+                            prog["etaSeconds"] = eta_s
+                        await self.publish(session_id, "refining.progress", prog)
                     continue
 
                 utterance_id = queue.popleft()
@@ -801,8 +881,17 @@ class TranscriptPipeline:
                         "code": "TRANSCRIPT_PROCESSING_FAILED", "message": "课堂转写的后处理遇到错误",
                     })
         finally:
+            total = self.batch_totals.pop(session_id, 0)
+            self.batch_started_at.pop(session_id, None)
             self.queues.pop(session_id, None)
             self.workers.pop(session_id, None)
+            if total > 0:
+                await self.publish(session_id, "refining.progress", {
+                    "total": total,
+                    "remaining": 0,
+                    "processed": total,
+                    "etaSeconds": 0,
+                })
 
     async def process_batch(
         self, session_id: str, utterance_ids: list[str], settings: AppSettings, *, download_prompt_sent: bool = False,

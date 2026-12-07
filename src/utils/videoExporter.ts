@@ -1,8 +1,15 @@
-import { ArrayBufferTarget, Muxer } from 'mp4-muxer';
+import { ArrayBufferTarget, Muxer, StreamTarget } from 'mp4-muxer';
 import type { SessionWorkspacePayload, VideoExportOptions } from '../types/domain';
-import { parseWavBuffer, pickSupportedAacSampleRate, resampleFloat32Mono } from './audioEncoders';
+import {
+  parseWavBuffer,
+  pickSupportedAacSampleRate,
+  resampleFloat32Mono,
+  type ParsedWavAudio,
+} from './audioEncoders';
 import {
   buildVideoTimeline,
+  computeVideoFrameStateKey,
+  createVideoTimelineCursor,
   drawVideoFrame,
   resolveVideoDimensions,
   type VideoTimelinePlan,
@@ -16,10 +23,11 @@ export interface VideoRenderProgress {
 }
 
 export interface VideoRenderResult {
-  blob: Blob;
+  blob: Blob | null;
   extension: 'mp4' | 'webm';
   mimeType: string;
   durationMs: number;
+  streamed?: boolean;
 }
 
 async function loadImages(urls: Array<{ id: string; url: string }>): Promise<Map<string, HTMLImageElement>> {
@@ -78,12 +86,13 @@ function yieldTick(): Promise<void> {
 }
 
 async function renderViaWebCodecs(
-  wavBuffer: ArrayBuffer,
+  parsedAudio: ParsedWavAudio | null,
   options: VideoExportOptions,
   timeline: VideoTimelinePlan,
   imageMap: Map<string, HTMLImageElement>,
   onProgress?: (p: VideoRenderProgress) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  streamWriter?: (data: Uint8Array, position: number) => Promise<void>
 ): Promise<VideoRenderResult> {
   const { width, height } = resolveVideoDimensions(options.aspectRatio, options.resolution);
   const fps = options.fps;
@@ -93,13 +102,41 @@ async function renderViaWebCodecs(
     throw new Error('WEBCODECS_UNSUPPORTED');
   }
 
-  const parsedAudio = parseWavBuffer(wavBuffer);
-  const aacSampleRate = await pickSupportedAacSampleRate(parsedAudio.sampleRate);
-  const aacPcm = aacSampleRate
-    ? resampleFloat32Mono(parsedAudio.pcmFloat32, parsedAudio.sampleRate, aacSampleRate)
-    : null;
+  const isStreamingVideoOnly = Boolean(streamWriter);
+  let aacSampleRate: number | null = null;
+  let aacPcm: Float32Array | null = null;
+  if (!isStreamingVideoOnly && parsedAudio) {
+    aacSampleRate = await pickSupportedAacSampleRate(parsedAudio.sampleRate);
+    aacPcm = aacSampleRate
+      ? resampleFloat32Mono(parsedAudio.pcmFloat32, parsedAudio.sampleRate, aacSampleRate)
+      : null;
+  }
 
-  const target = new ArrayBufferTarget();
+  let writeError: unknown = null;
+  let pendingBytes = 0;
+  let writeQueue: Promise<void> = Promise.resolve();
+  const arrayBufferTarget = isStreamingVideoOnly ? null : new ArrayBufferTarget();
+  const target = isStreamingVideoOnly
+    ? new StreamTarget({
+        chunked: true,
+        chunkSize: 2 * 1024 * 1024,
+        onData: (data, position) => {
+          // Copy slice immediately because StreamTarget reuses its internal chunk buffer.
+          const copy = new Uint8Array(data);
+          pendingBytes += copy.byteLength;
+          writeQueue = writeQueue.then(async () => {
+            try {
+              await streamWriter!(copy, position);
+            } catch (err) {
+              writeError = err;
+            } finally {
+              pendingBytes = Math.max(0, pendingBytes - copy.byteLength);
+            }
+          });
+        },
+      })
+    : arrayBufferTarget!;
+
   const muxer = new Muxer({
     target,
     video: {
@@ -117,7 +154,7 @@ async function renderViaWebCodecs(
           },
         }
       : {}),
-    fastStart: 'in-memory',
+    fastStart: isStreamingVideoOnly ? false : 'in-memory',
   });
 
   let fatalError: unknown = null;
@@ -150,6 +187,9 @@ async function renderViaWebCodecs(
   canvas.height = height;
   const ctx = canvas.getContext('2d', { alpha: false })!;
   const stickyCardCache = new Map<string, HTMLCanvasElement>();
+  const subtitleLinesCache = new Map<string, string[]>();
+  const cursor = createVideoTimelineCursor();
+  let lastStateKey: string | null = null;
 
   const totalFrames = Math.max(1, Math.ceil((timeline.durationMs / 1000) * fps));
   const frameDurationUs = Math.round(1_000_000 / fps);
@@ -162,18 +202,25 @@ async function renderViaWebCodecs(
         throw new DOMException('已取消视频导出', 'AbortError');
       }
       if (fatalError) throw fatalError;
+      if (writeError) throw writeError;
 
       const timeMs = (f * 1000) / fps;
-      drawVideoFrame(
-        ctx,
-        width,
-        height,
-        timeMs,
-        timeline,
-        options,
-        imageMap,
-        stickyCardCache
-      );
+      const stateKey = computeVideoFrameStateKey(timeMs, timeline, options, cursor);
+      if (f === 0 || stateKey === null || stateKey !== lastStateKey) {
+        drawVideoFrame(
+          ctx,
+          width,
+          height,
+          timeMs,
+          timeline,
+          options,
+          imageMap,
+          stickyCardCache,
+          cursor,
+          subtitleLinesCache
+        );
+      }
+      lastStateKey = stateKey;
 
       const frame = new VideoFrame(canvas, {
         timestamp: f * frameDurationUs,
@@ -183,7 +230,7 @@ async function renderViaWebCodecs(
       videoEncoder.encode(frame, { keyFrame: isKeyFrame });
       frame.close();
 
-      // 交替推送音频块防止内存堆积
+      // 交替推送音频块防止内存堆积（非流式兜底模式）
       if (audioEncoder && aacSampleRate && aacPcm && audioCursor < aacPcm.length) {
         const targetSample = Math.min(
           aacPcm.length,
@@ -206,14 +253,19 @@ async function renderViaWebCodecs(
         }
       }
 
-      if (videoEncoder.encodeQueueSize > 10 || f % 12 === 0) {
+      if (videoEncoder.encodeQueueSize > 10 || pendingBytes > 8 * 1024 * 1024 || f % 12 === 0) {
         onProgress?.({
           stage: 'rendering',
           percent: Math.min(95, Math.round((f * 92) / totalFrames) + 2),
           currentFrame: f + 1,
           totalFrames,
         });
-        while (videoEncoder.encodeQueueSize > 8 && !signal?.aborted && !fatalError) {
+        while (
+          (videoEncoder.encodeQueueSize > 8 || pendingBytes > 8 * 1024 * 1024) &&
+          !signal?.aborted &&
+          !fatalError &&
+          !writeError
+        ) {
           await yieldTick();
         }
         if (f % 12 === 0) await yieldTick();
@@ -248,9 +300,14 @@ async function renderViaWebCodecs(
     await videoEncoder.flush();
     if (audioEncoder) await audioEncoder.flush();
     if (fatalError) throw fatalError;
+    if (writeError) throw writeError;
     muxer.finalize();
+    await writeQueue;
+    if (writeError) throw writeError;
 
-    const blob = new Blob([target.buffer], { type: 'video/mp4' });
+    const blob = arrayBufferTarget
+      ? new Blob([arrayBufferTarget.buffer], { type: 'video/mp4' })
+      : null;
     onProgress?.({
       stage: 'muxing',
       percent: 100,
@@ -262,6 +319,7 @@ async function renderViaWebCodecs(
       extension: 'mp4',
       mimeType: 'video/mp4',
       durationMs: timeline.durationMs,
+      streamed: isStreamingVideoOnly,
     };
   } finally {
     try {
@@ -295,6 +353,10 @@ async function renderViaMediaRecorderFallback(
   canvas.height = height;
   const ctx = canvas.getContext('2d', { alpha: false })!;
   const stickyCardCache = new Map<string, HTMLCanvasElement>();
+  const subtitleLinesCache = new Map<string, string[]>();
+  const cursor = createVideoTimelineCursor();
+  let lastStateKey: string | null = null;
+  let frameTick = 0;
 
   const audioCtx = new AudioContext();
   const decoded = await audioCtx.decodeAudioData(wavBuffer.slice(0));
@@ -365,16 +427,24 @@ async function renderViaMediaRecorderFallback(
 
     timer = window.setInterval(() => {
       const elapsed = performance.now() - startTs;
-      drawVideoFrame(
-        ctx,
-        width,
-        height,
-        Math.min(timeline.durationMs, elapsed),
-        timeline,
-        options,
-        imageMap,
-        stickyCardCache
-      );
+      const tMs = Math.min(timeline.durationMs, elapsed);
+      const stateKey = computeVideoFrameStateKey(tMs, timeline, options, cursor);
+      if (frameTick === 0 || stateKey === null || stateKey !== lastStateKey) {
+        drawVideoFrame(
+          ctx,
+          width,
+          height,
+          tMs,
+          timeline,
+          options,
+          imageMap,
+          stickyCardCache,
+          cursor,
+          subtitleLinesCache
+        );
+      }
+      lastStateKey = stateKey;
+      frameTick += 1;
       const pct = Math.min(98, Math.round((elapsed * 100) / Math.max(1, timeline.durationMs)));
       onProgress?.({
         stage: 'rendering',
@@ -391,14 +461,19 @@ async function renderViaMediaRecorderFallback(
 
 export async function renderClassroomVideo(params: {
   workspace: SessionWorkspacePayload;
-  wavBuffer: ArrayBuffer;
+  wavBuffer?: ArrayBuffer;
+  durationMs?: number;
   options: VideoExportOptions;
   onProgress?: (p: VideoRenderProgress) => void;
   signal?: AbortSignal;
+  streamWriter?: (data: Uint8Array, position: number) => Promise<void>;
 }): Promise<VideoRenderResult> {
-  const { workspace, wavBuffer, options, onProgress, signal } = params;
-  const parsed = parseWavBuffer(wavBuffer);
-  const timeline = buildVideoTimeline(workspace, options, parsed.durationMs);
+  const { workspace, wavBuffer, durationMs, options, onProgress, signal, streamWriter } = params;
+  const parsed = wavBuffer
+    ? parseWavBuffer(wavBuffer, { needInt16: false, needFloat32: !streamWriter })
+    : null;
+  const resolvedDurationMs = durationMs ?? parsed?.durationMs ?? workspace.audioDurationMs ?? 12_000;
+  const timeline = buildVideoTimeline(workspace, options, resolvedDurationMs);
   onProgress?.({ stage: 'preparing', percent: 2, currentFrame: 0, totalFrames: 1 });
 
   const imageMap = options.showScreenshots
@@ -407,18 +482,19 @@ export async function renderClassroomVideo(params: {
 
   try {
     return await renderViaWebCodecs(
-      wavBuffer,
+      parsed,
       options,
       timeline,
       imageMap,
       onProgress,
-      signal
+      signal,
+      streamWriter
     );
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') {
       throw err;
     }
-    if (err instanceof Error && err.message === 'WEBCODECS_UNSUPPORTED') {
+    if (err instanceof Error && err.message === 'WEBCODECS_UNSUPPORTED' && wavBuffer) {
       return renderViaMediaRecorderFallback(
         wavBuffer,
         options,

@@ -536,6 +536,7 @@ class AppSettings(WireModel):
     aec3_prompt_dismissed: bool = False
     enable_dual_channel_speaker_split: bool = True
     enable_post_segment_refinement: bool = False
+    enable_local_asr_gpu: bool = True
     global_hotwords: Annotated[list[Label], Field(max_length=200)] = Field(default_factory=list)
     desktop_hotkeys: DesktopHotkeys = Field(default_factory=DesktopHotkeys)
     qa_sandbox: QaSandboxSettings = Field(default_factory=QaSandboxSettings)
@@ -574,11 +575,16 @@ class LocalAsrGpuStatus(WireModel):
     gpu_detected: bool = False
     gpu_name: str = ""
     gpu_vram_mb: int = 0
+    gpu_vendor: str = ""
     cuda_provider_compiled: bool = False
     cuda_runtime_ready: bool = False
+    directml_ready: bool = False
+    coreml_ready: bool = False
+    gpu_backend: Literal["cuda", "directml", "coreml", "cpu"] = "cpu"
+    gpu_enabled: bool = True
     missing_cuda_dlls: list[str] = Field(default_factory=list)
     cuda_dll_dirs: list[str] = Field(default_factory=list)
-    active_provider: Literal["cuda", "cpu"] = "cpu"
+    active_provider: Literal["cuda", "directml", "coreml", "cpu"] = "cpu"
 
 
 class LocalAsrCatalogStatus(WireModel):
@@ -699,8 +705,16 @@ class HighlightsEvent(WireModel):
 
 class AudioExportRequest(WireModel):
     denoise: StrictBool = False
+    format: Literal["wav", "mp3", "m4a"] = "wav"
 
 
 class MediaExportUploadInit(WireModel):
     filename: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
     mime_type: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)] = "application/octet-stream"
+
+
+class VideoMuxRequest(WireModel):
+    video_job_id: Id
+    audio_job_id: Id
+    filename: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)] = "课堂视频.mp4"
+    duration_ms: int = 0

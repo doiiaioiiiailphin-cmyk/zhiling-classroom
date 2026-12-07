@@ -41,6 +41,86 @@ export interface VideoTimelinePlan {
   subtitles: SubtitleCue[];
 }
 
+export interface VideoTimelineCursor {
+  screenshotIdx: number;
+  stickyStartIdx: number;
+  subtitleIdx: number;
+  lastTimeMs: number;
+}
+
+export function createVideoTimelineCursor(): VideoTimelineCursor {
+  return {
+    screenshotIdx: 0,
+    stickyStartIdx: 0,
+    subtitleIdx: 0,
+    lastTimeMs: -1,
+  };
+}
+
+function advanceCursorIfNeeded(timeMs: number, cursor: VideoTimelineCursor): void {
+  if (timeMs < cursor.lastTimeMs) {
+    cursor.screenshotIdx = 0;
+    cursor.stickyStartIdx = 0;
+    cursor.subtitleIdx = 0;
+  }
+  cursor.lastTimeMs = timeMs;
+}
+
+function findActiveScreenshotIndex(
+  screenshots: ScreenshotCue[],
+  timeMs: number,
+  cursor: VideoTimelineCursor
+): number {
+  let idx = cursor.screenshotIdx;
+  while (idx < screenshots.length && screenshots[idx].endMs < timeMs) {
+    idx += 1;
+  }
+  cursor.screenshotIdx = idx;
+  if (idx < screenshots.length && timeMs >= screenshots[idx].startMs && timeMs <= screenshots[idx].endMs) {
+    return idx;
+  }
+  return -1;
+}
+
+function findActiveStickiesAt(
+  stickies: StickyCue[],
+  timeMs: number,
+  cursor: VideoTimelineCursor
+): StickyCue[] {
+  let start = cursor.stickyStartIdx;
+  while (start < stickies.length && stickies[start].endMs < timeMs) {
+    start += 1;
+  }
+  cursor.stickyStartIdx = start;
+  const active: StickyCue[] = [];
+  for (let i = start; i < stickies.length; i += 1) {
+    const st = stickies[i];
+    if (st.startMs > timeMs) break;
+    if (timeMs <= st.endMs) {
+      active.push(st);
+    }
+  }
+  return active;
+}
+
+function findActiveSubtitleCue(
+  subtitles: SubtitleCue[],
+  timeMs: number,
+  cursor: VideoTimelineCursor
+): SubtitleCue | null {
+  let idx = cursor.subtitleIdx;
+  while (idx < subtitles.length && subtitles[idx].endMs < timeMs) {
+    idx += 1;
+  }
+  cursor.subtitleIdx = idx;
+  if (idx < subtitles.length && timeMs >= subtitles[idx].startMs && timeMs <= subtitles[idx].endMs) {
+    return subtitles[idx];
+  }
+  return null;
+}
+
+const BREATH_ZOOM_STEPS = 160;
+
 export const VIDEO_BACKGROUND_PRESETS: Array<{
   id: VideoBackgroundPreset;
   label: string;
@@ -271,6 +351,7 @@ export function buildVideoTimeline(
       endMs: desiredEnd,
     });
   }
+  stickies.sort((a, b) => a.startMs - b.startMs);
 
   return {
     durationMs,
@@ -708,7 +789,8 @@ function drawSubtitleOverlay(
   cue: SubtitleCue,
   timeMs: number,
   options: VideoExportOptions,
-  chromaSafe: boolean
+  chromaSafe: boolean,
+  subtitleLinesCache?: Map<string, string[]>
 ) {
   const relIn = Math.min(1, Math.max(0, (timeMs - cue.startMs) / 220));
   const relOut = Math.min(1, Math.max(0, (cue.endMs - timeMs) / 180));
@@ -729,7 +811,19 @@ function drawSubtitleOverlay(
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
 
-  const lines = wrapTextLines(ctx, cue.text, maxTextWidth, 2);
+  let lines: string[] | undefined;
+  if (subtitleLinesCache) {
+    lines = subtitleLinesCache.get(cue.id);
+    if (!lines) {
+      lines = wrapTextLines(ctx, cue.text, maxTextWidth, 2);
+      if (subtitleLinesCache.size > 256) {
+        subtitleLinesCache.clear();
+      }
+      subtitleLinesCache.set(cue.id, lines);
+    }
+  } else {
+    lines = wrapTextLines(ctx, cue.text, maxTextWidth, 2);
+  }
   if (lines.length === 0) {
     ctx.restore();
     return;
@@ -798,6 +892,59 @@ function drawSubtitleOverlay(
   ctx.restore();
 }
 
+export function computeVideoFrameStateKey(
+  timeMs: number,
+  timeline: VideoTimelinePlan,
+  options: VideoExportOptions,
+  cursor: VideoTimelineCursor
+): string | null {
+  advanceCursorIfNeeded(timeMs, cursor);
+  const chromaSafe = isChromaBackground(options.backgroundPreset);
+
+  let shotKey = 'none';
+  if (options.showScreenshots && timeline.screenshots.length > 0) {
+    const currentIdx = findActiveScreenshotIndex(timeline.screenshots, timeMs, cursor);
+    if (currentIdx !== -1) {
+      const cur = timeline.screenshots[currentIdx];
+      const elapsed = timeMs - cur.startMs;
+      const xfade = Math.max(150, Math.min(2000, options.crossfadeMs));
+      if (elapsed < xfade && (currentIdx > 0 || cur.startMs === 0)) {
+        return null;
+      }
+      const segLen = Math.max(1, cur.endMs - cur.startMs);
+      const breathStep = chromaSafe ? 0 : Math.round(Math.min(1, elapsed / segLen) * BREATH_ZOOM_STEPS);
+      shotKey = `${cur.id}:${breathStep}`;
+    }
+  }
+
+  let stickyKey = 'none';
+  if (options.showStickyNotes && timeline.stickies.length > 0) {
+    const activeStickies = findActiveStickiesAt(timeline.stickies, timeMs, cursor);
+    if (activeStickies.length > 0) {
+      const visible = activeStickies.slice(0, 2);
+      for (const cue of visible) {
+        if (timeMs < cue.inEndMs || timeMs >= cue.outStartMs) {
+          return null;
+        }
+      }
+      stickyKey = visible.map((c) => c.id).join(',');
+    }
+  }
+
+  let subKey = 'none';
+  if (options.showSubtitles && timeline.subtitles.length > 0) {
+    const activeSub = findActiveSubtitleCue(timeline.subtitles, timeMs, cursor);
+    if (activeSub) {
+      if (timeMs - activeSub.startMs < 220 || activeSub.endMs - timeMs < 180) {
+        return null;
+      }
+      subKey = activeSub.id;
+    }
+  }
+
+  return `${shotKey}|${stickyKey}|${subKey}`;
+}
+
 export function drawVideoFrame(
   ctx: CanvasRenderingContext2D,
   width: number,
@@ -806,8 +953,13 @@ export function drawVideoFrame(
   timeline: VideoTimelinePlan,
   options: VideoExportOptions,
   imageMap: Map<string, HTMLImageElement>,
-  stickyCardCache: Map<string, HTMLCanvasElement>
+  stickyCardCache: Map<string, HTMLCanvasElement>,
+  cursor?: VideoTimelineCursor,
+  subtitleLinesCache?: Map<string, string[]>
 ): void {
+  const activeCursor = cursor ?? createVideoTimelineCursor();
+  advanceCursorIfNeeded(timeMs, activeCursor);
+
   const chromaSafe = isChromaBackground(options.backgroundPreset);
   const bgColor = resolveBackgroundColor(options.backgroundPreset, options.customBackgroundColor);
 
@@ -818,21 +970,15 @@ export function drawVideoFrame(
   // 2. 课堂截图淡入淡出底图（交叉渐变）
   if (options.showScreenshots && timeline.screenshots.length > 0) {
     const xfade = Math.max(150, Math.min(2000, options.crossfadeMs));
-    let currentIdx = -1;
-    for (let i = 0; i < timeline.screenshots.length; i += 1) {
-      const s = timeline.screenshots[i];
-      if (timeMs >= s.startMs && timeMs <= s.endMs) {
-        currentIdx = i;
-        break;
-      }
-    }
+    const currentIdx = findActiveScreenshotIndex(timeline.screenshots, timeMs, activeCursor);
 
     if (currentIdx !== -1) {
       const cur = timeline.screenshots[currentIdx];
       const curImg = imageMap.get(cur.id);
       const elapsed = timeMs - cur.startMs;
       const segLen = Math.max(1, cur.endMs - cur.startMs);
-      const breathZoom = chromaSafe ? 1.0 : 1.0 + 0.025 * Math.min(1, elapsed / segLen);
+      const breathStep = chromaSafe ? 0 : Math.round(Math.min(1, elapsed / segLen) * BREATH_ZOOM_STEPS);
+      const breathZoom = chromaSafe ? 1.0 : 1.0 + 0.025 * (breathStep / BREATH_ZOOM_STEPS);
 
       if (currentIdx > 0 && elapsed < xfade) {
         const prev = timeline.screenshots[currentIdx - 1];
@@ -853,9 +999,7 @@ export function drawVideoFrame(
 
   // 3. 便签条 3D 贴入 / 撕下层
   if (options.showStickyNotes && timeline.stickies.length > 0) {
-    const activeStickies = timeline.stickies.filter(
-      (st) => timeMs >= st.startMs && timeMs <= st.endMs
-    );
+    const activeStickies = findActiveStickiesAt(timeline.stickies, timeMs, activeCursor);
     const isPortrait = height > width;
     const noteW = Math.round(isPortrait ? width * 0.56 : Math.min(width * 0.28, height * 0.44));
     const noteH = Math.round(noteW * 0.82);
@@ -907,16 +1051,18 @@ export function drawVideoFrame(
 
   // 4. 精修逐字稿字幕层
   if (options.showSubtitles && timeline.subtitles.length > 0) {
-    let activeSub: SubtitleCue | null = null;
-    for (let i = 0; i < timeline.subtitles.length; i += 1) {
-      const sub = timeline.subtitles[i];
-      if (timeMs >= sub.startMs && timeMs <= sub.endMs) {
-        activeSub = sub;
-        break;
-      }
-    }
+    const activeSub = findActiveSubtitleCue(timeline.subtitles, timeMs, activeCursor);
     if (activeSub) {
-      drawSubtitleOverlay(ctx, width, height, activeSub, timeMs, options, chromaSafe);
+      drawSubtitleOverlay(
+        ctx,
+        width,
+        height,
+        activeSub,
+        timeMs,
+        options,
+        chromaSafe,
+        subtitleLinesCache
+      );
     }
   }
 }

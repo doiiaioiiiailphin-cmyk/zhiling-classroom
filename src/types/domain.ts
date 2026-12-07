@@ -234,6 +234,7 @@ export interface AudioImportProgress {
   totalBytes: number;
   percent: number;
   detail?: string;
+  etaSeconds?: number;
 }
 
 export interface ChatWorkflowStep {
@@ -453,6 +454,7 @@ export interface AppSettings {
   aec3PromptDismissed: boolean;
   enableDualChannelSpeakerSplit: boolean;
   enablePostSegmentRefinement?: boolean;
+  enableLocalAsrGpu?: boolean;
   globalHotwords: string[];
   desktopHotkeys: DesktopHotkeys;
   qaSandbox?: QaSandboxSettings;
@@ -491,11 +493,16 @@ export interface LocalAsrGpuStatus {
   gpuDetected: boolean;
   gpuName: string;
   gpuVramMb: number;
+  gpuVendor?: string;
   cudaProviderCompiled: boolean;
   cudaRuntimeReady: boolean;
+  directmlReady?: boolean;
+  coremlReady?: boolean;
+  gpuBackend?: 'cuda' | 'directml' | 'coreml' | 'cpu';
+  gpuEnabled?: boolean;
   missingCudaDlls: string[];
   cudaDllDirs: string[];
-  activeProvider: 'cuda' | 'cpu';
+  activeProvider: 'cuda' | 'directml' | 'coreml' | 'cpu';
 }
 
 export interface LocalAsrCatalogStatus {
@@ -568,6 +575,15 @@ export type ClassroomServerEvent =
       type: 'session.duration';
       payload: {
         durationSeconds: number;
+      };
+    }
+  | {
+      type: 'refining.progress';
+      payload: {
+        total: number;
+        remaining: number;
+        processed: number;
+        etaSeconds?: number;
       };
     }
   | {
@@ -678,6 +694,9 @@ export interface AudioExportStreamResult {
   durationMs: number;
   denoised: boolean;
   engine: 'raw' | 'gtcrn' | 'spectral-fallback';
+  format?: AudioExportFormat;
+  encoder?: string;
+  ffmpegAvailable?: boolean;
   downloadUrl: string;
 }
 
@@ -698,5 +717,6 @@ export interface AudioImportTaskState {
   running: boolean;
   fileName: string;
   title: string;
+  sessionId?: string | null;
   progress: AudioImportProgress | null;
 }

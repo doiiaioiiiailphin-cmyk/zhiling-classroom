@@ -35,6 +35,7 @@ import {
   getPasteShortcutLabel,
   useViewportLayout,
 } from '../../utils/desktopBridge';
+import { formatEtaSeconds } from '../../utils/formatEta';
 import { triggerHaptic } from '../../utils/springPhysics';
 import { copyTextToClipboard } from '../../utils/fileDownload';
 import {
@@ -1100,6 +1101,16 @@ export const TranscriptPanel: React.FC = React.memo(() => {
   const batchDeleteMode = useAppStore((s) => s.transcriptBatchDeleteMode);
   const setBatchDeleteMode = useAppStore((s) => s.setTranscriptBatchDeleteMode);
   const showNotice = useAppStore((s) => s.showNotice);
+  const audioImportState = useAppStore((s) => s.audioImportState);
+  const cancelAudioImport = useAppStore((s) => s.cancelAudioImport);
+  const refiningState = useAppStore((s) =>
+    sessionId ? s.backgroundRefiningBySession[sessionId] ?? null : null
+  );
+  const [importStopHovered, setImportStopHovered] = useState(false);
+  const [confirmStopImportOpen, setConfirmStopImportOpen] = useState(false);
+  const isImportingThisSession = Boolean(
+    sessionId && audioImportState.running && audioImportState.sessionId === sessionId
+  );
 
   const viewport = useViewportLayout();
   const isMobileInteraction = viewport.isMobileTouchLayout;
@@ -2381,6 +2392,79 @@ export const TranscriptPanel: React.FC = React.memo(() => {
         </div>
       )}
 
+      {isImportingThisSession && audioImportState.progress && (
+        <div className="bg-[#F5F8FF] border-b border-[#DCE8FF] px-3.5 sm:px-5 py-2 space-y-1.5 shrink-0">
+          <div className="flex items-center justify-between gap-3 text-[13px]">
+            <div className="flex items-center gap-2 min-w-0 text-[#1456F0] font-medium">
+              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+              <span className="truncate">
+                {audioImportState.progress.detail || '正在语音转写导入...'}
+              </span>
+            </div>
+            <div className="flex items-center gap-2.5 shrink-0">
+              {formatEtaSeconds(audioImportState.progress.etaSeconds) && (
+                <span className="text-[12px] text-[#646A73] tabular-nums">
+                  {formatEtaSeconds(audioImportState.progress.etaSeconds)}
+                </span>
+              )}
+              <span className="text-[13px] font-semibold text-[#1F2329] tabular-nums">
+                {audioImportState.progress.percent}%
+              </span>
+              <button
+                type="button"
+                onMouseEnter={() => setImportStopHovered(true)}
+                onMouseLeave={() => setImportStopHovered(false)}
+                onClick={() => setConfirmStopImportOpen(true)}
+                className={`h-7 w-[106px] rounded-md text-white text-[12px] font-medium inline-flex items-center justify-center text-center whitespace-nowrap transition-colors cursor-pointer ${
+                  importStopHovered ? 'bg-[#D83931] hover:bg-[#C22B24]' : 'bg-[#1456F0]'
+                }`}
+              >
+                {importStopHovered ? '停止任务' : '正在转写...'}
+              </button>
+            </div>
+          </div>
+          <div className="h-1 w-full rounded-full bg-[#DCE8FF] overflow-hidden">
+            <div
+              className="h-full rounded-full bg-[#1456F0] transition-[width] duration-200"
+              style={{
+                width: `${Math.min(100, Math.max(4, audioImportState.progress.percent))}%`,
+              }}
+            />
+          </div>
+        </div>
+      )}
+
+      {!isImportingThisSession && refiningState && refiningState.remaining > 0 && (
+        <div className="bg-[#F5F8FF] border-b border-[#DCE8FF] px-3.5 sm:px-5 py-2 space-y-1.5 shrink-0">
+          <div className="flex items-center justify-between gap-3 text-[13px]">
+            <div className="flex items-center gap-2 min-w-0 text-[#1456F0] font-medium">
+              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+              <span className="truncate">
+                AI 后台整理中 · 已完成 {refiningState.processed} / {refiningState.total} 句（可直接阅读或导出）
+              </span>
+            </div>
+            <div className="flex items-center gap-2.5 shrink-0 tabular-nums">
+              {formatEtaSeconds(refiningState.etaSeconds) && (
+                <span className="text-[12px] text-[#646A73]">
+                  {formatEtaSeconds(refiningState.etaSeconds)}
+                </span>
+              )}
+              <span className="text-[13px] font-semibold text-[#1F2329]">
+                {Math.min(99, Math.round((refiningState.processed / Math.max(1, refiningState.total)) * 100))}%
+              </span>
+            </div>
+          </div>
+          <div className="h-1 w-full rounded-full bg-[#DCE8FF] overflow-hidden">
+            <div
+              className="h-full rounded-full bg-[#1456F0] transition-[width] duration-300"
+              style={{
+                width: `${Math.min(100, Math.max(4, Math.round((refiningState.processed / Math.max(1, refiningState.total)) * 100)))}%`,
+              }}
+            />
+          </div>
+        </div>
+      )}
+
       {/* 划词快捷工具条（复制 / 追问 AI） */}
       {selectionBar && !batchDeleteMode && (
         <div
@@ -2970,6 +3054,39 @@ export const TranscriptPanel: React.FC = React.memo(() => {
             />
           </div>
         )}
+      </Modal>
+
+      <Modal
+        open={confirmStopImportOpen && isImportingThisSession}
+        onClose={() => setConfirmStopImportOpen(false)}
+        title="停止转写任务"
+        widthClass="max-w-sm"
+      >
+        <div className="p-5 space-y-4">
+          <p className="text-[14px] text-[#4E5969] leading-relaxed">
+            确定要停止当前转写导入任务吗？已转写完成的内容和课堂记录会保留，不会丢失。
+          </p>
+          <div className="flex items-center justify-end gap-2.5">
+            <button
+              type="button"
+              onClick={() => setConfirmStopImportOpen(false)}
+              className="min-h-9 px-4 rounded-lg border border-[#DEE0E3] bg-white hover:bg-[#F2F3F5] text-[14px] font-medium text-[#1F2329] cursor-pointer"
+            >
+              继续运行
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setConfirmStopImportOpen(false);
+                setImportStopHovered(false);
+                cancelAudioImport();
+              }}
+              className="min-h-9 px-4 rounded-lg bg-[#D83931] hover:bg-[#C22B24] text-white text-[14px] font-medium cursor-pointer"
+            >
+              确认停止
+            </button>
+          </div>
+        </div>
       </Modal>
     </section>
   );

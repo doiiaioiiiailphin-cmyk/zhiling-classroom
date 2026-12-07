@@ -62,7 +62,7 @@ MODEL_MIRRORS: tuple[str, ...] = (
     "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main",
 )
 
-_SENSEVOICE_TAG_RE = re.compile(r"<\|[^|>]+\|>")
+_SENSEVOICE_TAG_RE = re.compile(r"<\|[^|>]+\|>|<\s*(?:sil|blank|sos|eos|unk)\s*>", re.IGNORECASE)
 _ACTIVE_RUNTIME: BuiltinAsrRuntime | None = None
 
 
@@ -157,7 +157,7 @@ LOCAL_ASR_MODELS: tuple[LocalAsrModelSpec, ...] = (
         engine_type="fire_red_ctc",
         name="FireRedASR2-CTC（本地旗舰）",
         vendor="FireRed",
-        description="小红书开源工业级中文/方言/英文 CTC 模型，识别精度高；开启 CUDA GPU 后可达约 80x 实时加速（纯 CPU 较慢）。",
+        description="小红书开源工业级中文/方言/英文 CTC 模型，识别精度高；开启 GPU 加速后可达约 80x 实时加速（纯 CPU 较慢）。",
         tags=("GPU 极速推荐", "中文高准", "体积均衡"),
         dirname="fire-red-asr2-ctc-int8",
         expected_bytes=520_516_278,
@@ -526,13 +526,28 @@ def _safe_extract_tar_bz2(archive_path: Path, target_dir: Path) -> None:
 class LocalSpeakerTracker:
     """基于 sherpa-onnx SpeakerEmbeddingExtractor + SpeakerEmbeddingManager 的在线声纹聚类。"""
 
-    def __init__(self, model_path: Path, *, expected_mode: str = "auto", threshold: float = 0.56):
+    def __init__(
+        self,
+        model_path: Path,
+        *,
+        expected_mode: str = "auto",
+        threshold: float = 0.56,
+        prefer_gpu: bool = True,
+    ):
         import sherpa_onnx  # type: ignore
 
-        cuda_runtime.register_cuda_dll_dirs((model_path.parent.parent,))
-        prefer_cuda = cuda_runtime.is_cuda_runtime_ready((model_path.parent.parent,))
-        num_threads = 2 if prefer_cuda else min(4, max(1, (os.cpu_count() or 2) // 2 or 1))
-        provider = "cuda" if prefer_cuda else "cpu"
+        cpu_threads = min(4, max(1, (os.cpu_count() or 2) // 2 or 1))
+        provider = "cpu"
+        num_threads = cpu_threads
+        if prefer_gpu:
+            if sys.platform == "win32":
+                cuda_runtime.register_cuda_dll_dirs((model_path.parent.parent,))
+                if cuda_runtime.is_cuda_runtime_ready((model_path.parent.parent,)):
+                    provider = "cuda"
+                    num_threads = 2
+            elif sys.platform == "darwin" and cuda_runtime.is_coreml_available():
+                provider = "coreml"
+                num_threads = 2
         try:
             config = sherpa_onnx.SpeakerEmbeddingExtractorConfig(
                 model=str(model_path),
@@ -542,11 +557,11 @@ class LocalSpeakerTracker:
             )
             self._extractor = sherpa_onnx.SpeakerEmbeddingExtractor(config)
         except Exception as exc:
-            if provider == "cuda":
-                logger.warning("CUDA speaker extractor init failed (%s); falling back to CPU", exc)
+            if provider != "cpu":
+                logger.warning("%s speaker extractor init failed (%s); falling back to CPU", provider, exc)
                 config = sherpa_onnx.SpeakerEmbeddingExtractorConfig(
                     model=str(model_path),
-                    num_threads=min(4, max(1, (os.cpu_count() or 2) // 2 or 1)),
+                    num_threads=cpu_threads,
                     debug=False,
                     provider="cpu",
                 )
@@ -728,18 +743,48 @@ class BuiltinAsrRuntime:
                 roots.append(p)
         return tuple(roots)
 
+    def set_prefer_gpu(self, enabled: bool) -> None:
+        next_val = bool(enabled)
+        if next_val == self._prefer_gpu:
+            return
+        self._prefer_gpu = next_val
+        self.unload()
+
     def resolve_execution_provider(self, *, prefer_gpu: bool | None = None) -> str:
         want_gpu = self._prefer_gpu if prefer_gpu is None else bool(prefer_gpu)
-        if want_gpu and cuda_runtime.is_cuda_runtime_ready(self._cuda_search_roots()):
+        if not want_gpu:
+            return "cpu"
+        if sys.platform == "win32":
+            if cuda_runtime.is_cuda_runtime_ready(self._cuda_search_roots()):
+                return "cuda"
+            det, _name, _vram, _vendor = cuda_runtime.probe_any_gpu()
+            if det and cuda_runtime.is_directml_available():
+                return "directml"
+            return "cpu"
+        if sys.platform == "darwin":
+            return "coreml" if cuda_runtime.is_coreml_available() else "cpu"
+        if cuda_runtime.is_cuda_runtime_ready(self._cuda_search_roots()):
             return "cuda"
         return "cpu"
 
     def active_device_label(self) -> str:
         prov = self.resolve_execution_provider()
+        if prov == "cpu":
+            return "CPU"
+        _det, name, _vram, _vendor = cuda_runtime.probe_any_gpu()
+        short_name = (
+            name.replace("NVIDIA GeForce ", "")
+            .replace("AMD Radeon(TM) ", "")
+            .replace("AMD Radeon ", "")
+            .replace("Intel(R) ", "")
+            .strip()
+        )
         if prov == "cuda":
-            _det, name, _vram = cuda_runtime.probe_nvidia_gpu()
-            short_name = name.replace("NVIDIA GeForce ", "").strip() or "CUDA GPU"
-            return f"GPU ({short_name})"
+            return f"GPU ({short_name or 'CUDA'})"
+        if prov == "directml":
+            return f"GPU · DirectML ({short_name or 'DX12'})"
+        if prov == "coreml":
+            return f"Apple CoreML ({short_name or 'macOS'})"
         return "CPU"
 
     def catalog_status(self) -> dict:
@@ -789,6 +834,7 @@ class BuiltinAsrRuntime:
         gpu = cuda_runtime.gpu_status(
             self._cuda_search_roots(),
             active_provider=self.resolve_execution_provider(),
+            gpu_enabled=self._prefer_gpu,
         )
         return {
             "sherpaAvailable": _sherpa_available(),
@@ -856,7 +902,7 @@ class BuiltinAsrRuntime:
     def _prepare_files_for_provider(
         self, spec: LocalAsrModelSpec, model_dir: Path, files: dict[str, Path], provider: str,
     ) -> dict[str, Path]:
-        if provider != "cuda":
+        if provider not in ("cuda", "directml", "coreml"):
             return files
         cache_dir = model_dir / ".cuda_fp16"
         converted = dict(files)
@@ -925,6 +971,19 @@ class BuiltinAsrRuntime:
             )
         raise AppError(400, "ASR_UNSUPPORTED_MODEL", f"不支持的本地模型引擎类型：{spec.engine_type}")
 
+    def _build_directml_recognizer(
+        self, spec: LocalAsrModelSpec, files: dict[str, Path], lang_key: str,
+    ):
+        from .directml_asr import DirectMLOfflineRecognizer
+
+        return DirectMLOfflineRecognizer(
+            engine_type=spec.engine_type,
+            model_path=files["model"],
+            tokens_path=files["tokens"],
+            language=lang_key,
+            use_itn=True,
+        )
+
     def _build_recognizer(self, spec: LocalAsrModelSpec, lang_key: str, *, prefer_gpu: bool | None = None):
         model_dir = self.get_model_dir(spec.id)
         files = _resolve_spec_files(spec, model_dir)
@@ -943,7 +1002,38 @@ class BuiltinAsrRuntime:
                 return recognizer
             except Exception as exc:
                 self._gpu_fallback_reason = str(exc)
-                logger.warning("CUDA GPU initialization failed for %s (%s); falling back to CPU", spec.id, exc)
+                logger.warning("CUDA GPU initialization failed for %s (%s); falling back", spec.id, exc)
+                if spec.engine_type in ("fire_red_ctc", "sense_voice") and cuda_runtime.is_directml_available():
+                    try:
+                        dml_files = self._prepare_files_for_provider(spec, model_dir, files, "directml")
+                        rec = self._build_directml_recognizer(spec, dml_files, lang_key)
+                        logger.info("Initialized local ASR recognizer %s on DirectML GPU (FP16)", spec.id)
+                        return rec
+                    except Exception as dml_exc:
+                        logger.warning("DirectML fallback failed for %s (%s)", spec.id, dml_exc)
+        elif provider == "directml":
+            if spec.engine_type in ("fire_red_ctc", "sense_voice"):
+                try:
+                    dml_files = self._prepare_files_for_provider(spec, model_dir, files, "directml")
+                    rec = self._build_directml_recognizer(spec, dml_files, lang_key)
+                    self._gpu_fallback_reason = None
+                    logger.info("Initialized local ASR recognizer %s on DirectML GPU (FP16)", spec.id)
+                    return rec
+                except Exception as exc:
+                    self._gpu_fallback_reason = str(exc)
+                    logger.warning("DirectML GPU initialization failed for %s (%s); falling back to CPU", spec.id, exc)
+        elif provider == "coreml":
+            try:
+                coreml_files = self._prepare_files_for_provider(spec, model_dir, files, "coreml")
+                rec = self._create_recognizer_instance(
+                    spec, coreml_files, lang_key, provider="coreml", num_threads=2
+                )
+                self._gpu_fallback_reason = None
+                logger.info("Initialized local ASR recognizer %s on Apple CoreML (FP16)", spec.id)
+                return rec
+            except Exception as exc:
+                self._gpu_fallback_reason = str(exc)
+                logger.warning("CoreML initialization failed for %s (%s); falling back to CPU", spec.id, exc)
         return self._create_recognizer_instance(
             spec, files, lang_key, provider="cpu", num_threads=cpu_threads
         )
@@ -1128,7 +1218,11 @@ class BuiltinAsrRuntime:
         files = _resolve_addon_file(spec, self.get_model_dir("speaker-3dspeaker"))
         if not files:
             return None
-        return LocalSpeakerTracker(files["model"], expected_mode=expected_mode)
+        return LocalSpeakerTracker(
+            files["model"],
+            expected_mode=expected_mode,
+            prefer_gpu=self._prefer_gpu,
+        )
 
     def _warmup(self, model_id: str = DEFAULT_MODEL_ID) -> None:
         spec = ALL_LOCAL_SPECS.get(model_id)

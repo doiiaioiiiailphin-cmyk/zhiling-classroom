@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
+import importlib.util
 import json
 import logging
 import os
@@ -11,15 +12,17 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import sys
 import threading
 import time
+from typing import Literal
 from urllib.parse import quote
 
 import httpx
 
 from ..errors import AppError
 from ..providers.asr.base import BYTES_PER_MS, SAMPLE_RATE
-from .audio import AudioStorage, WAV_HEADER, wav_header
+from .audio import AudioStorage, WAV_HEADER, _resolve_ffmpeg_executable, wav_header
 
 logger = logging.getLogger(__name__)
 
@@ -59,60 +62,62 @@ def _content_disposition(filename: str) -> str:
 
 
 def spectral_denoise_int16_pcm(pcm_int16_bytes: bytes, sample_rate: int = SAMPLE_RATE) -> bytes:
-    """纯 numpy 80Hz 高通滤波 + 噪声门限谱减 + 柔和平滑（无神经网络模型时的零依赖离线兜底）。"""
+    """向量化 numpy 80Hz 高通滤波 + 噪声门限谱减 + 柔和平滑（无神经网络模型时的离线兜底）。"""
     import numpy as np
 
     samples = np.frombuffer(pcm_int16_bytes, dtype="<i2").astype(np.float32) / 32768.0
     if samples.size == 0:
         return b""
 
-    # 1. 一阶 IIR 高通滤波（~80 Hz），消除空调低频隆隆声与直流偏移
-    rc = 1.0 / (2.0 * np.pi * 80.0)
-    dt = 1.0 / float(max(8000, sample_rate))
-    alpha = rc / (rc + dt)
-    hp = np.empty_like(samples)
-    prev_y = 0.0
-    prev_x = float(samples[0])
-    hp[0] = 0.0
-    # 按短块递推并保持低内存开销
-    for idx in range(1, samples.size):
-        x = float(samples[idx])
-        prev_y = alpha * (prev_y + x - prev_x)
-        prev_x = x
-        hp[idx] = prev_y
-
-    # 2. 短时傅里叶变换（512 点 Hann 窗，50% 重叠）估算底层平稳噪声谱
+    # 1. 去直流并计算 80 Hz 一阶高通频率响应，消除空调低频隆隆声与直流偏移
+    hp = samples - np.float32(np.mean(samples, dtype=np.float64))
+    sr = float(max(8000, sample_rate))
     win_len = 512
     hop = 256
     if hp.size < win_len:
+        freqs = np.fft.rfftfreq(hp.size, d=1.0 / sr).astype(np.float32)
+        hp_resp = (freqs / np.sqrt(freqs * freqs + np.float32(80.0 * 80.0))).astype(np.float32)
+        hp = np.fft.irfft(np.fft.rfft(hp) * hp_resp, n=hp.size).astype(np.float32)
         peak = float(np.max(np.abs(hp))) or 1.0
         out = np.clip(hp * min(1.5, 0.92 / peak), -1.0, 1.0)
         return (out * 32767.0).astype("<i2").tobytes()
 
-    pad_tail = (hop - (hp.size - win_len) % hop) % hop
-    padded = np.pad(hp, (0, pad_tail), mode="constant")
+    # 2. 短时傅里叶变换（512 点 Hann 窗，50% 重叠），两端补足一个 hop 消除边界窗衰落放大
+    pad_left = hop
+    min_total = hp.size + pad_left + hop
+    rem = (min_total - win_len) % hop
+    pad_right = hop + ((hop - rem) % hop)
+    padded = np.pad(hp, (pad_left, pad_right), mode="reflect" if hp.size > hop else "constant")
     window = np.hanning(win_len).astype(np.float32)
     frames = np.lib.stride_tricks.sliding_window_view(padded, win_len)[::hop]
     spectra = np.fft.rfft(frames * window, axis=1)
     mag = np.abs(spectra)
-    phase = np.angle(spectra)
 
     # 使用每频带 20% 分位数作为平稳背景噪声基线，避免损伤突发人声
     noise_floor = np.percentile(mag, 20, axis=0, keepdims=True) * 1.35
-    gain = np.maximum(0.14, 1.0 - noise_floor / np.maximum(mag, 1e-6))
+    gain = np.maximum(0.14, 1.0 - noise_floor / np.maximum(mag, 1e-6)).astype(np.float32)
     # 轻微频率平滑减少音乐噪声
     if gain.shape[1] >= 3:
         gain[:, 1:-1] = 0.25 * gain[:, :-2] + 0.5 * gain[:, 1:-1] + 0.25 * gain[:, 2:]
 
-    cleaned_frames = np.fft.irfft(mag * gain * np.exp(1j * phase), n=win_len, axis=1) * window
+    freqs = np.fft.rfftfreq(win_len, d=1.0 / sr).astype(np.float32)
+    hp_resp = (freqs / np.sqrt(freqs * freqs + np.float32(80.0 * 80.0))).astype(np.float32)
+    gain *= hp_resp[None, :]
+
+    cleaned_frames = np.fft.irfft(spectra * gain, n=win_len, axis=1).astype(np.float32) * window
     out_buf = np.zeros(padded.size, dtype=np.float32)
     norm_buf = np.zeros(padded.size, dtype=np.float32)
     win_sq = window * window
-    for i in range(cleaned_frames.shape[0]):
-        start = i * hop
-        out_buf[start : start + win_len] += cleaned_frames[i]
-        norm_buf[start : start + win_len] += win_sq
-    out = out_buf[: hp.size] / np.maximum(norm_buf[: hp.size], 1e-6)
+    even = cleaned_frames[0::2]
+    even_end = even.shape[0] * win_len
+    out_buf[:even_end] += even.reshape(-1)
+    norm_buf[:even_end] += np.tile(win_sq, even.shape[0])
+    odd = cleaned_frames[1::2]
+    if odd.shape[0] > 0:
+        odd_end = hop + odd.shape[0] * win_len
+        out_buf[hop:odd_end] += odd.reshape(-1)
+        norm_buf[hop:odd_end] += np.tile(win_sq, odd.shape[0])
+    out = out_buf[pad_left : pad_left + hp.size] / np.maximum(norm_buf[pad_left : pad_left + hp.size], 1e-6)
 
     # 3. 轻度 RMS 响度归一化，确保人声清晰不过载
     rms = float(np.sqrt(np.mean(out * out)))
@@ -138,6 +143,7 @@ class MediaExportService:
         self._download_lock = asyncio.Lock()
         self._denoiser_lock = threading.Lock()
         self._denoiser_instance = None
+        self._denoiser_prefer_gpu: bool | None = None
 
     @property
     def gtcrn_model_path(self) -> Path:
@@ -208,15 +214,24 @@ class MediaExportService:
         )
         return {"jobId": job_id, "filename": safe_name, "mimeType": mime_type}
 
-    def append_upload_chunk(self, job_id: str, chunk: bytes) -> int:
+    def append_upload_chunk(self, job_id: str, chunk: bytes, *, offset: int | None = None) -> int:
         file_path, _filename, _mime = self.get_job_file(job_id)
         current_size = file_path.stat().st_size
-        if current_size + len(chunk) > MAX_UPLOAD_JOB_BYTES:
-            raise AppError(413, "EXPORT_FILE_TOO_LARGE", "单次导出媒体文件不能超过 2 GB")
+        if offset is None:
+            if current_size + len(chunk) > MAX_UPLOAD_JOB_BYTES:
+                raise AppError(413, "EXPORT_FILE_TOO_LARGE", "单次导出媒体文件不能超过 2 GB")
+            if chunk:
+                with file_path.open("ab") as fh:
+                    fh.write(chunk)
+            return current_size + len(chunk)
+
+        if offset < 0 or offset + len(chunk) > MAX_UPLOAD_JOB_BYTES:
+            raise AppError(413, "EXPORT_FILE_TOO_LARGE", "写入偏移越界或单次导出媒体文件超过 2 GB")
         if chunk:
-            with file_path.open("ab") as fh:
+            with file_path.open("r+b") as fh:
+                fh.seek(offset)
                 fh.write(chunk)
-        return current_size + len(chunk)
+        return file_path.stat().st_size
 
     def delete_job(self, job_id: str) -> None:
         meta_path = self._meta_path(job_id)
@@ -261,23 +276,52 @@ class MediaExportService:
                     part.unlink(missing_ok=True)
         return None
 
-    def _get_gtcrn_denoiser(self, model_path: Path):
+    def _get_gtcrn_denoiser(self, model_path: Path, *, prefer_gpu: bool = True):
         import sherpa_onnx  # type: ignore
 
         with self._denoiser_lock:
-            if self._denoiser_instance is not None:
+            if self._denoiser_instance is not None and self._denoiser_prefer_gpu == prefer_gpu:
                 return self._denoiser_instance
             num_threads = min(4, max(1, (os.cpu_count() or 2) // 2 or 1))
-            cfg = sherpa_onnx.OfflineSpeechDenoiserConfig(
-                model=sherpa_onnx.OfflineSpeechDenoiserModelConfig(
-                    gtcrn=sherpa_onnx.OfflineSpeechDenoiserGtcrnModelConfig(model=str(model_path)),
-                    num_threads=num_threads,
-                    debug=False,
-                    provider="cpu",
+            provider = "cpu"
+            if prefer_gpu:
+                from . import cuda_runtime
+
+                if sys.platform == "win32":
+                    asr_root = self.data_root / "addons" / "builtin-asr"
+                    cuda_runtime.register_cuda_dll_dirs((asr_root,))
+                    if cuda_runtime.is_cuda_runtime_ready((asr_root,)):
+                        provider = "cuda"
+                        num_threads = 2
+                elif sys.platform == "darwin" and cuda_runtime.is_coreml_available():
+                    provider = "coreml"
+                    num_threads = 2
+            try:
+                cfg = sherpa_onnx.OfflineSpeechDenoiserConfig(
+                    model=sherpa_onnx.OfflineSpeechDenoiserModelConfig(
+                        gtcrn=sherpa_onnx.OfflineSpeechDenoiserGtcrnModelConfig(model=str(model_path)),
+                        num_threads=num_threads,
+                        debug=False,
+                        provider=provider,
+                    )
                 )
-            )
-            denoiser = sherpa_onnx.OfflineSpeechDenoiser(cfg)
+                denoiser = sherpa_onnx.OfflineSpeechDenoiser(cfg)
+            except Exception as exc:
+                if provider != "cpu":
+                    logger.warning("%s GTCRN denoiser init failed (%s); falling back to CPU", provider, exc)
+                    cfg = sherpa_onnx.OfflineSpeechDenoiserConfig(
+                        model=sherpa_onnx.OfflineSpeechDenoiserModelConfig(
+                            gtcrn=sherpa_onnx.OfflineSpeechDenoiserGtcrnModelConfig(model=str(model_path)),
+                            num_threads=min(4, max(1, (os.cpu_count() or 2) // 2 or 1)),
+                            debug=False,
+                            provider="cpu",
+                        )
+                    )
+                    denoiser = sherpa_onnx.OfflineSpeechDenoiser(cfg)
+                else:
+                    raise
             self._denoiser_instance = denoiser
+            self._denoiser_prefer_gpu = prefer_gpu
             return denoiser
 
     @staticmethod
@@ -297,6 +341,303 @@ class MediaExportService:
             out = np.interp(x_new, x_old, out).astype(np.float32)
         return (np.clip(out, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
 
+    @staticmethod
+    def _encode_wav_to_mp3_lameenc(input_wav_path: Path, output_mp3_path: Path) -> None:
+        import lameenc  # type: ignore
+
+        encoder = lameenc.Encoder()
+        encoder.set_bit_rate(128)
+        encoder.set_in_sample_rate(SAMPLE_RATE)
+        encoder.set_channels(1)
+        encoder.set_quality(5)
+        tmp_path = output_mp3_path.with_suffix(".mp3.part")
+        try:
+            with input_wav_path.open("rb") as src, tmp_path.open("wb") as dst:
+                src.seek(WAV_HEADER.size)
+                while True:
+                    chunk = src.read(262_144)
+                    if not chunk:
+                        break
+                    usable = len(chunk) & ~1
+                    if usable > 0:
+                        dst.write(encoder.encode(chunk[:usable]))
+                dst.write(encoder.flush())
+            os.replace(tmp_path, output_mp3_path)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+    @staticmethod
+    async def _run_ffmpeg_audio_encode(
+        ffmpeg_bin: str,
+        input_path: Path,
+        output_path: Path,
+        target_format: Literal["mp3", "m4a"],
+        codec: str,
+        duration_ms: int,
+        *,
+        pct_start: int,
+        pct_end: int,
+        message_prefix: str,
+    ) -> AsyncIterator[dict]:
+        extra_args = (
+            ["-c:a", codec, "-b:a", "128k", "-ac", "1", "-ar", str(SAMPLE_RATE)]
+            if target_format == "mp3"
+            else [
+                "-c:a",
+                codec,
+                "-b:a",
+                "128k",
+                "-ac",
+                "1",
+                "-ar",
+                str(SAMPLE_RATE),
+                "-movflags",
+                "+faststart",
+            ]
+        )
+        cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-progress",
+            "pipe:1",
+            "-i",
+            str(input_path),
+            "-vn",
+            *extra_args,
+            str(output_path),
+        ]
+        popen_kwargs: dict = {
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.PIPE,
+        }
+        if sys.platform == "win32":
+            popen_kwargs["creationflags"] = 0x08000000
+
+        proc = await asyncio.create_subprocess_exec(*cmd, **popen_kwargs)
+        started_at = time.monotonic()
+        last_pct = -1
+        last_emit = 0.0
+        span = max(1, pct_end - pct_start)
+        total_ms = max(1, duration_ms)
+        out_ms = 0
+
+        try:
+            assert proc.stdout is not None
+            while True:
+                line_bytes = await proc.stdout.readline()
+                if not line_bytes:
+                    break
+                line = line_bytes.decode("utf-8", errors="ignore").strip()
+                if line.startswith("out_time_us="):
+                    val = line.split("=", 1)[1].strip()
+                    if val.isdigit():
+                        out_ms = max(out_ms, int(val) // 1000)
+                elif line.startswith("out_time_ms="):
+                    val = line.split("=", 1)[1].strip()
+                    if val.isdigit():
+                        # FFmpeg -progress historically writes microseconds to out_time_ms
+                        parsed = int(val)
+                        out_ms = max(out_ms, parsed // 1000 if parsed > total_ms * 2 else parsed)
+                elif line == "progress=continue":
+                    frac = min(0.99, out_ms / float(total_ms))
+                    pct = min(pct_end, pct_start + int(frac * span))
+                    now = time.monotonic()
+                    elapsed = now - started_at
+                    if pct > last_pct or (now - last_emit) >= 0.25:
+                        last_pct = pct
+                        last_emit = now
+                        eta_s: int | None = None
+                        if elapsed >= 0.5 and out_ms > 0 and out_ms < total_ms:
+                            rate = out_ms / elapsed
+                            if rate > 0:
+                                eta_s = max(1, int(round((total_ms - out_ms) / rate)))
+                        ev = {
+                            "type": "progress",
+                            "stage": "encoding",
+                            "percent": pct,
+                            "message": f"{message_prefix}（{pct}%）...",
+                        }
+                        if eta_s is not None:
+                            ev["etaSeconds"] = eta_s
+                        yield ev
+
+            rc = await proc.wait()
+            if rc != 0:
+                err_bytes = await proc.stderr.read() if proc.stderr is not None else b""
+                err_txt = err_bytes.decode("utf-8", errors="ignore").strip()
+                raise RuntimeError(f"ffmpeg exited with {rc}: {err_txt[:300]}")
+        except BaseException:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                await proc.wait()
+            output_path.unlink(missing_ok=True)
+            raise
+
+    async def mux_video_with_audio_stream(
+        self,
+        *,
+        video_job_id: str,
+        audio_job_id: str,
+        filename: str = "课堂视频.mp4",
+        duration_ms: int = 0,
+    ) -> AsyncIterator[dict]:
+        """使用原生 FFmpeg 将纯视频流与音频流无重编码视频轨合并为 faststart MP4。"""
+        video_path, _vid_name, _vid_mime = self.get_job_file(video_job_id)
+        audio_path, _aud_name, _aud_mime = self.get_job_file(audio_job_id)
+        ffmpeg_bin = _resolve_ffmpeg_executable()
+        if not ffmpeg_bin:
+            raise AppError(400, "FFMPEG_REQUIRED", "未检测到 FFmpeg，无法在后端合成音视频")
+
+        out_job_id = secrets.token_hex(12)
+        safe_name = _safe_filename(filename, "课堂视频.mp4")
+        if not safe_name.lower().endswith(".mp4"):
+            safe_name = f"{Path(safe_name).stem or '课堂视频'}.mp4"
+        out_path = self.exports_dir / f"{out_job_id}.mp4"
+        codecs = ["aac_at", "aac"] if sys.platform == "darwin" else ["aac"]
+        total_ms = max(1, duration_ms)
+
+        yield {
+            "type": "progress",
+            "stage": "muxing",
+            "percent": 5,
+            "message": "正在使用 FFmpeg 快速封装音视频轨道...",
+        }
+
+        last_err: Exception | None = None
+        for codec in codecs:
+            out_path.unlink(missing_ok=True)
+            cmd = [
+                ffmpeg_bin,
+                "-y",
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-progress",
+                "pipe:1",
+                "-i",
+                str(video_path),
+                "-i",
+                str(audio_path),
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-c:v",
+                "copy",
+                "-c:a",
+                codec,
+                "-b:a",
+                "128k",
+                "-ac",
+                "1",
+                "-ar",
+                "48000",
+                "-shortest",
+                "-movflags",
+                "+faststart",
+                str(out_path),
+            ]
+            popen_kwargs: dict = {
+                "stdout": asyncio.subprocess.PIPE,
+                "stderr": asyncio.subprocess.PIPE,
+            }
+            if sys.platform == "win32":
+                popen_kwargs["creationflags"] = 0x08000000
+
+            proc = await asyncio.create_subprocess_exec(*cmd, **popen_kwargs)
+            started_at = time.monotonic()
+            last_pct = 5
+            last_emit = 0.0
+            out_ms = 0
+            try:
+                assert proc.stdout is not None
+                while True:
+                    line_bytes = await proc.stdout.readline()
+                    if not line_bytes:
+                        break
+                    line = line_bytes.decode("utf-8", errors="ignore").strip()
+                    if line.startswith("out_time_us="):
+                        val = line.split("=", 1)[1].strip()
+                        if val.isdigit():
+                            out_ms = max(out_ms, int(val) // 1000)
+                    elif line.startswith("out_time_ms="):
+                        val = line.split("=", 1)[1].strip()
+                        if val.isdigit():
+                            parsed = int(val)
+                            out_ms = max(out_ms, parsed // 1000 if parsed > total_ms * 2 else parsed)
+                    elif line == "progress=continue":
+                        frac = min(0.99, out_ms / float(total_ms))
+                        pct = min(98, 5 + int(frac * 93))
+                        now = time.monotonic()
+                        elapsed = now - started_at
+                        if pct > last_pct or (now - last_emit) >= 0.25:
+                            last_pct = pct
+                            last_emit = now
+                            eta_s: int | None = None
+                            if elapsed >= 0.5 and out_ms > 0 and out_ms < total_ms:
+                                rate = out_ms / elapsed
+                                if rate > 0:
+                                    eta_s = max(1, int(round((total_ms - out_ms) / rate)))
+                            ev = {
+                                "type": "progress",
+                                "stage": "muxing",
+                                "percent": pct,
+                                "message": f"正在封装 MP4 音视频（{pct}%）...",
+                            }
+                            if eta_s is not None:
+                                ev["etaSeconds"] = eta_s
+                            yield ev
+                rc = await proc.wait()
+                if rc != 0:
+                    err_bytes = await proc.stderr.read() if proc.stderr is not None else b""
+                    raise RuntimeError(
+                        f"ffmpeg video mux exited with {rc}: {err_bytes.decode('utf-8', errors='ignore')[:300]}"
+                    )
+                if out_path.is_file() and out_path.stat().st_size > 0:
+                    last_err = None
+                    break
+            except BaseException as exc:
+                if proc.returncode is None:
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+                    await proc.wait()
+                out_path.unlink(missing_ok=True)
+                if not isinstance(exc, Exception):
+                    raise
+                last_err = exc
+                logger.warning("FFmpeg video+audio mux failed with %s: %s", codec, exc)
+
+        if last_err is not None or not out_path.is_file() or out_path.stat().st_size <= 0:
+            raise AppError(500, "VIDEO_MUX_FAILED", f"FFmpeg 合并音视频失败：{last_err or '输出为空'}")
+
+        self._save_job_meta(
+            ExportJobMeta(
+                job_id=out_job_id,
+                filename=safe_name,
+                mime_type="video/mp4",
+                file_path=out_path,
+            )
+        )
+        yield {
+            "type": "done",
+            "data": {
+                "jobId": out_job_id,
+                "filename": safe_name,
+                "sizeBytes": out_path.stat().st_size,
+                "durationMs": duration_ms,
+                "downloadUrl": f"/api/v1/media-exports/{out_job_id}/download",
+            },
+        }
+
     async def prepare_audio_export_stream(
         self,
         session_id: str,
@@ -305,6 +646,8 @@ class MediaExportService:
         denoise: bool,
         client: httpx.AsyncClient,
         suggested_title: str = "",
+        output_format: str = "wav",
+        prefer_gpu: bool = True,
     ) -> AsyncIterator[dict]:
         self._cleanup_stale_exports()
         src_path = audio_storage.path(session_id)
@@ -315,14 +658,88 @@ class MediaExportService:
         if pcm_total_bytes <= 0:
             raise AppError(404, "AUDIO_NOT_FOUND", "该课堂录音文件尚未写入有效音频采样")
 
+        req_fmt: Literal["wav", "mp3", "m4a"] = (
+            output_format if output_format in ("wav", "mp3", "m4a") else "wav"  # type: ignore[assignment]
+        )
         duration_ms = pcm_total_bytes // BYTES_PER_MS
         job_id = secrets.token_hex(12)
         stem = _safe_filename(suggested_title or "课堂录音", "课堂录音")
         if stem.lower().endswith(".wav"):
             stem = stem[:-4]
         suffix_tag = "-降噪版" if denoise else "-完整原声"
-        out_filename = f"{stem}{suffix_tag}.wav"
-        dest_path = self.exports_dir / f"{job_id}.wav"
+        wav_filename = f"{stem}{suffix_tag}.wav"
+        dest_wav = self.exports_dir / f"{job_id}.wav"
+
+        ffmpeg_bin = _resolve_ffmpeg_executable()
+        has_ffmpeg = bool(ffmpeg_bin)
+        has_lameenc = (
+            req_fmt == "mp3"
+            and not has_ffmpeg
+            and importlib.util.find_spec("lameenc") is not None
+        )
+        can_native_encode = req_fmt in ("mp3", "m4a") and (has_ffmpeg or has_lameenc)
+
+        async def _try_native_encode(
+            source_wav: Path,
+            *,
+            pct_start: int,
+            pct_end: int,
+        ) -> AsyncIterator[tuple[dict | None, tuple[Path, str, str, str, str] | None]]:
+            assert req_fmt in ("mp3", "m4a")
+            dest_encoded = self.exports_dir / f"{job_id}.{req_fmt}"
+            encoded_name = f"{stem}{suffix_tag}.{req_fmt}"
+            mime_type = "audio/mpeg" if req_fmt == "mp3" else "audio/mp4"
+            msg_prefix = "正在原生高速编码 MP3" if req_fmt == "mp3" else "正在原生高速编码 M4A"
+            if ffmpeg_bin:
+                codecs = (
+                    ["libmp3lame"]
+                    if req_fmt == "mp3"
+                    else (["aac_at", "aac"] if sys.platform == "darwin" else ["aac"])
+                )
+                last_err: Exception | None = None
+                for codec in codecs:
+                    dest_encoded.unlink(missing_ok=True)
+                    try:
+                        async for ev in self._run_ffmpeg_audio_encode(
+                            ffmpeg_bin,
+                            source_wav,
+                            dest_encoded,
+                            req_fmt,
+                            codec,
+                            duration_ms,
+                            pct_start=pct_start,
+                            pct_end=pct_end,
+                            message_prefix=msg_prefix,
+                        ):
+                            yield ev, None
+                        if dest_encoded.is_file() and dest_encoded.stat().st_size > 0:
+                            yield None, (dest_encoded, encoded_name, mime_type, req_fmt, f"ffmpeg-{codec}")
+                            return
+                    except Exception as exc:
+                        last_err = exc
+                        logger.warning("Native ffmpeg %s encoding failed: %s", codec, exc)
+                if last_err is not None:
+                    dest_encoded.unlink(missing_ok=True)
+            if req_fmt == "mp3" and importlib.util.find_spec("lameenc") is not None:
+                dest_encoded.unlink(missing_ok=True)
+                yield (
+                    {
+                        "type": "progress",
+                        "stage": "encoding",
+                        "percent": pct_start,
+                        "message": f"{msg_prefix}...",
+                    },
+                    None,
+                )
+                try:
+                    await asyncio.to_thread(self._encode_wav_to_mp3_lameenc, source_wav, dest_encoded)
+                    if dest_encoded.is_file() and dest_encoded.stat().st_size > 0:
+                        yield None, (dest_encoded, encoded_name, mime_type, "mp3", "lameenc")
+                        return
+                except Exception as exc:
+                    dest_encoded.unlink(missing_ok=True)
+                    logger.warning("Native lameenc encoding failed: %s", exc)
+            yield None, None
 
         yield {
             "type": "progress",
@@ -332,9 +749,49 @@ class MediaExportService:
         }
 
         if not denoise:
-            # 直接写出带标准 RIFF 头的完整无损 WAV
+            if can_native_encode:
+                yield {
+                    "type": "progress",
+                    "stage": "encoding",
+                    "percent": 6,
+                    "message": f"正在使用原生编码器导出 {req_fmt.upper()}...",
+                }
+                encoded_meta: tuple[Path, str, str, str, str] | None = None
+                async for ev, meta in _try_native_encode(src_path, pct_start=8, pct_end=98):
+                    if ev is not None:
+                        yield ev
+                    if meta is not None:
+                        encoded_meta = meta
+                if encoded_meta is not None:
+                    out_path, out_name, out_mime, out_fmt, encoder_label = encoded_meta
+                    self._save_job_meta(
+                        ExportJobMeta(
+                            job_id=job_id,
+                            filename=out_name,
+                            mime_type=out_mime,
+                            file_path=out_path,
+                        )
+                    )
+                    yield {
+                        "type": "done",
+                        "data": {
+                            "jobId": job_id,
+                            "filename": out_name,
+                            "sizeBytes": out_path.stat().st_size,
+                            "durationMs": duration_ms,
+                            "denoised": False,
+                            "engine": "raw",
+                            "format": out_fmt,
+                            "encoder": encoder_label,
+                            "ffmpegAvailable": has_ffmpeg,
+                            "downloadUrl": f"/api/v1/media-exports/{job_id}/download",
+                        },
+                    }
+                    return
+
+            # 直接写出带标准 RIFF 头的完整无损 WAV（或无原生编码器时兜底传给前端）
             copied = 0
-            with src_path.open("rb") as src, dest_path.open("wb") as dst:
+            with src_path.open("rb") as src, dest_wav.open("wb") as dst:
                 dst.write(wav_header(pcm_total_bytes))
                 src.seek(WAV_HEADER.size)
                 while copied < pcm_total_bytes:
@@ -354,20 +811,23 @@ class MediaExportService:
             self._save_job_meta(
                 ExportJobMeta(
                     job_id=job_id,
-                    filename=out_filename,
+                    filename=wav_filename,
                     mime_type="audio/wav",
-                    file_path=dest_path,
+                    file_path=dest_wav,
                 )
             )
             yield {
                 "type": "done",
                 "data": {
                     "jobId": job_id,
-                    "filename": out_filename,
-                    "sizeBytes": dest_path.stat().st_size,
+                    "filename": wav_filename,
+                    "sizeBytes": dest_wav.stat().st_size,
                     "durationMs": duration_ms,
                     "denoised": False,
                     "engine": "raw",
+                    "format": "wav",
+                    "encoder": "wav",
+                    "ffmpegAvailable": has_ffmpeg,
                     "downloadUrl": f"/api/v1/media-exports/{job_id}/download",
                 },
             }
@@ -388,7 +848,9 @@ class MediaExportService:
                 }
             model_path = await self._ensure_gtcrn_model(client)
             if model_path is not None:
-                denoiser = await asyncio.to_thread(self._get_gtcrn_denoiser, model_path)
+                denoiser = await asyncio.to_thread(
+                    self._get_gtcrn_denoiser, model_path, prefer_gpu=prefer_gpu
+                )
                 engine = "gtcrn"
         except Exception as exc:
             logger.info("GTCRN unavailable, falling back to spectral denoiser: %s", exc)
@@ -413,9 +875,11 @@ class MediaExportService:
         processed_src_bytes = 0
         written_pcm_bytes = 0
         prev_tail_bytes = b""
+        denoise_pct_end = 78 if can_native_encode else 97
+        denoise_pct_span = denoise_pct_end - 16
 
         try:
-            with src_path.open("rb") as src, dest_path.open("wb") as dst:
+            with src_path.open("rb") as src, dest_wav.open("wb") as dst:
                 dst.write(wav_header(0))
                 src.seek(WAV_HEADER.size)
                 while processed_src_bytes < pcm_total_bytes:
@@ -441,7 +905,7 @@ class MediaExportService:
                     prev_tail_bytes = raw_win[-overlap_bytes:] if (not is_last and len(raw_win) > overlap_bytes) else b""
 
                     processed_src_bytes += len(raw_win)
-                    pct = min(97, 16 + int(processed_src_bytes * 81 / max(1, pcm_total_bytes)))
+                    pct = min(denoise_pct_end, 16 + int(processed_src_bytes * denoise_pct_span / max(1, pcm_total_bytes)))
                     yield {
                         "type": "progress",
                         "stage": "denoising",
@@ -456,26 +920,65 @@ class MediaExportService:
                 dst.seek(0)
                 dst.write(wav_header(written_pcm_bytes))
         except Exception:
-            dest_path.unlink(missing_ok=True)
+            dest_wav.unlink(missing_ok=True)
             raise
+
+        final_duration_ms = max(duration_ms, written_pcm_bytes // BYTES_PER_MS)
+        if can_native_encode:
+            encoded_meta = None
+            async for ev, meta in _try_native_encode(dest_wav, pct_start=80, pct_end=98):
+                if ev is not None:
+                    yield ev
+                if meta is not None:
+                    encoded_meta = meta
+            if encoded_meta is not None:
+                out_path, out_name, out_mime, out_fmt, encoder_label = encoded_meta
+                dest_wav.unlink(missing_ok=True)
+                self._save_job_meta(
+                    ExportJobMeta(
+                        job_id=job_id,
+                        filename=out_name,
+                        mime_type=out_mime,
+                        file_path=out_path,
+                    )
+                )
+                yield {
+                    "type": "done",
+                    "data": {
+                        "jobId": job_id,
+                        "filename": out_name,
+                        "sizeBytes": out_path.stat().st_size,
+                        "durationMs": final_duration_ms,
+                        "denoised": True,
+                        "engine": engine,
+                        "format": out_fmt,
+                        "encoder": encoder_label,
+                        "ffmpegAvailable": has_ffmpeg,
+                        "downloadUrl": f"/api/v1/media-exports/{job_id}/download",
+                    },
+                }
+                return
 
         self._save_job_meta(
             ExportJobMeta(
                 job_id=job_id,
-                filename=out_filename,
+                filename=wav_filename,
                 mime_type="audio/wav",
-                file_path=dest_path,
+                file_path=dest_wav,
             )
         )
         yield {
             "type": "done",
             "data": {
                 "jobId": job_id,
-                "filename": out_filename,
-                "sizeBytes": dest_path.stat().st_size,
-                "durationMs": max(duration_ms, written_pcm_bytes // BYTES_PER_MS),
+                "filename": wav_filename,
+                "sizeBytes": dest_wav.stat().st_size,
+                "durationMs": final_duration_ms,
                 "denoised": True,
                 "engine": engine,
+                "format": "wav",
+                "encoder": "wav",
+                "ffmpegAvailable": has_ffmpeg,
                 "downloadUrl": f"/api/v1/media-exports/{job_id}/download",
             },
         }

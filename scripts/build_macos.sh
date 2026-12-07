@@ -49,8 +49,9 @@ export VITE_USE_MOCK="false"
 export VITE_API_BASE_URL="/api/v1"
 npm run build
 
-echo "[4/6] 安装 macOS 桌面宿主与本地语音引擎 (sherpa-onnx) 依赖..."
+echo "[4/6] 安装 macOS 桌面宿主与本地语音引擎 (sherpa-onnx + CoreML / numpy) 依赖..."
 "$PYTHON_BIN" -m pip install -r "$ROOT/backend/requirements-macos.txt"
+"$PYTHON_BIN" -c "import numpy, sherpa_onnx; print('macOS ASR runtime OK:', numpy.__version__, hasattr(sherpa_onnx, 'OfflineRecognizer'))"
 
 echo "[5/6] 使用 PyInstaller 构建 macOS .app 应用包 (release/ZhilingClassroom.app)..."
 MAC_DIST="$ROOT/build/pyinstaller-macos/dist"

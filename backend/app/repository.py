@@ -9,7 +9,7 @@ from uuid import uuid4
 from weakref import WeakValueDictionary
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import delete, func, select, tuple_, update
+from sqlalchemy import and_, delete, func, or_, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .db import (
@@ -558,9 +558,18 @@ class Repository:
     async def save_final(
         self, session_id: str, channel: str, text: str, start_ms: int, end_ms: int,
     ) -> tuple[FinalEvent, KnowledgeSegment | None]:
+        events, created_segment = await self.save_finals_batch(
+            session_id, [(channel, text, start_ms, end_ms)]
+        )
+        return events[0], created_segment
+
+    async def save_finals_batch(
+        self, session_id: str, items: list[tuple[str, str, int, int]],
+    ) -> tuple[list[FinalEvent], KnowledgeSegment | None]:
+        if not items:
+            return [], None
         async with self.db.write() as db:
             row = await require(db, ClassSession, session_id, "课堂")
-            speaker = await self._speaker(db, session_id, channel)
             segment = await db.scalar(
                 select(Segment).where(Segment.session_id == session_id).order_by(Segment.order_index.desc()).limit(1)
             )
@@ -572,13 +581,27 @@ class Repository:
                 created_segment = segment_item(segment)
             self.invalidate_explanation(segment)
             row.updated_at = now()
-            utterance = Utterance(
-                session_id=session_id, segment_id=segment.id, speaker_id=speaker.id,
-                start_time_ms=start_ms, end_time_ms=end_ms, raw_text=text, refined_text=text,
-            )
-            db.add(utterance)
+            speakers_by_channel: dict[str, Speaker] = {}
+            pairs: list[tuple[Utterance, str]] = []
+            for channel, text, start_ms, end_ms in items:
+                speaker = speakers_by_channel.get(channel)
+                if speaker is None:
+                    speaker = await self._speaker(db, session_id, channel)
+                    speakers_by_channel[channel] = speaker
+                utterance = Utterance(
+                    session_id=session_id, segment_id=segment.id, speaker_id=speaker.id,
+                    start_time_ms=start_ms, end_time_ms=end_ms, raw_text=text, refined_text=text,
+                )
+                db.add(utterance)
+                pairs.append((utterance, speaker.label))
             await db.flush()
-            return FinalEvent(segment_id=segment.id, utterance=utterance_item(utterance, speaker.label)), created_segment
+            return (
+                [
+                    FinalEvent(segment_id=segment.id, utterance=utterance_item(utt, spk_label))
+                    for utt, spk_label in pairs
+                ],
+                created_segment,
+            )
 
     @staticmethod
     def invalidate_explanation(segment: Segment):
@@ -689,6 +712,21 @@ class Repository:
             utterance.is_refined = True
             return utterance.segment_id
 
+    async def mark_fillers_refined_batch(
+        self, utterance_ids: list[str], *, clear_text: bool = True
+    ) -> dict[str, str]:
+        if not utterance_ids:
+            return {}
+        async with self.db.write() as db:
+            rows = list(await db.scalars(select(Utterance).where(Utterance.id.in_(utterance_ids))))
+            seg_map: dict[str, str] = {}
+            for utterance in rows:
+                if clear_text:
+                    utterance.refined_text = ""
+                utterance.is_refined = True
+                seg_map[utterance.id] = utterance.segment_id
+            return seg_map
+
     async def filter_non_empty_refined(self, utterance_ids: list[str]) -> list[str]:
         if not utterance_ids:
             return []
@@ -705,6 +743,19 @@ class Repository:
             if utterance is None:
                 return None
             return utterance.raw_text, utterance.segment_id
+
+    async def utterances_raw_and_segment_batch(
+        self, utterance_ids: list[str]
+    ) -> dict[str, tuple[str, str]]:
+        if not utterance_ids:
+            return {}
+        async with self.db.sessions() as db:
+            rows = await db.execute(
+                select(Utterance.id, Utterance.raw_text, Utterance.segment_id).where(
+                    Utterance.id.in_(utterance_ids)
+                )
+            )
+            return {uid: (raw_text, segment_id) for uid, raw_text, segment_id in rows}
 
     async def session_highlight_terms(self, session_id: str, *, limit: int = 80) -> list[str]:
         async with self.db.sessions() as db:
@@ -1631,6 +1682,20 @@ class Repository:
             lowered = text.casefold()
             return all(tok in lowered for tok in tokens)
 
+        sql_tokens = [
+            tok for tok in tokens
+            if tok.isascii() or (tok == tok.upper() and tok == tok.lower())
+        ]
+
+        def like_filter(column, toks: list[str] = sql_tokens):
+            clauses = []
+            for tok in toks:
+                escaped = tok.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                clauses.append(func.lower(column).like(f"%{escaped}%", escape="\\"))
+            return and_(*clauses) if clauses else None
+
+        per_table_cap = max(limit * 4, 160)
+
         hits: list[tuple[int, datetime, SearchHitItem]] = []
         async with self.db.sessions() as db:
             sess_stmt = select(ClassSession).order_by(ClassSession.updated_at.desc())
@@ -1657,8 +1722,17 @@ class Repository:
                         ),
                     ))
 
-            seg_rows = list(await db.scalars(select(Segment).where(Segment.session_id.in_(sess_ids))))
-            seg_map = {seg.id: seg for seg in seg_rows}
+            seg_stmt = (
+                select(Segment)
+                .join(ClassSession, ClassSession.id == Segment.session_id)
+                .where(Segment.session_id.in_(sess_ids))
+            )
+            seg_cond = like_filter(Segment.topic_title)
+            if seg_cond is not None:
+                seg_stmt = seg_stmt.where(seg_cond)
+            seg_rows = list(await db.scalars(
+                seg_stmt.order_by(ClassSession.updated_at.desc(), Segment.order_index).limit(per_table_cap)
+            ))
             for seg in seg_rows:
                 s = sess_map[seg.session_id]
                 if matches_all(seg.topic_title):
@@ -1676,14 +1750,23 @@ class Repository:
                         ),
                     ))
 
-            hl_rows = list(await db.scalars(
-                select(SegmentHighlight).where(SegmentHighlight.segment_id.in_(list(seg_map.keys())))
-            )) if seg_map else []
-            for hl in hl_rows:
+            hl_stmt = (
+                select(SegmentHighlight, Segment.session_id)
+                .join(Segment, Segment.id == SegmentHighlight.segment_id)
+                .join(ClassSession, ClassSession.id == Segment.session_id)
+                .where(Segment.session_id.in_(sess_ids))
+            )
+            hl_combined = func.coalesce(SegmentHighlight.term, "") + "：" + func.coalesce(SegmentHighlight.explanation, "")
+            hl_cond = like_filter(hl_combined)
+            if hl_cond is not None:
+                hl_stmt = hl_stmt.where(hl_cond)
+            hl_rows = list(await db.execute(
+                hl_stmt.order_by(ClassSession.updated_at.desc()).limit(per_table_cap)
+            ))
+            for hl, hl_session_id in hl_rows:
                 combined = f"{hl.term}：{hl.explanation}"
                 if matches_all(combined):
-                    seg = seg_map[hl.segment_id]
-                    s = sess_map[seg.session_id]
+                    s = sess_map[hl_session_id]
                     hits.append((
                         85,
                         s.updated_at,
@@ -1692,15 +1775,29 @@ class Repository:
                             session_title=s.title,
                             folder_id=s.folder_id,
                             kind="highlight",
-                            segment_id=seg.id,
+                            segment_id=hl.segment_id,
                             snippet=make_snippet(combined),
                             updated_at=iso_utc(s.updated_at),
                         ),
                     ))
 
+            utt_stmt = (
+                select(Utterance)
+                .join(ClassSession, ClassSession.id == Utterance.session_id)
+                .where(Utterance.session_id.in_(sess_ids))
+            )
+            utt_clauses = [
+                cond for cond in (
+                    like_filter(Utterance.user_note),
+                    like_filter(Utterance.refined_text),
+                    like_filter(Utterance.raw_text),
+                )
+                if cond is not None
+            ]
+            if utt_clauses:
+                utt_stmt = utt_stmt.where(or_(*utt_clauses))
             utt_rows = list(await db.scalars(
-                select(Utterance).where(Utterance.session_id.in_(sess_ids))
-                .order_by(Utterance.start_time_ms)
+                utt_stmt.order_by(ClassSession.updated_at.desc(), Utterance.start_time_ms).limit(per_table_cap)
             ))
             for utt in utt_rows:
                 primary = utt.refined_text.strip() or utt.raw_text.strip()
@@ -1741,8 +1838,16 @@ class Repository:
                         ),
                     ))
 
+            msg_stmt = (
+                select(Message)
+                .join(ClassSession, ClassSession.id == Message.session_id)
+                .where(Message.session_id.in_(sess_ids))
+            )
+            msg_cond = like_filter(Message.content)
+            if msg_cond is not None:
+                msg_stmt = msg_stmt.where(msg_cond)
             msg_rows = list(await db.scalars(
-                select(Message).where(Message.session_id.in_(sess_ids)).order_by(Message.created_at)
+                msg_stmt.order_by(ClassSession.updated_at.desc(), Message.created_at).limit(per_table_cap)
             ))
             for msg in msg_rows:
                 if matches_all(msg.content):
@@ -1761,8 +1866,16 @@ class Repository:
                         ),
                     ))
 
+            sticky_stmt = (
+                select(StickyNote)
+                .where(StickyNote.session_id.in_(sess_ids))
+            )
+            sticky_combined = func.coalesce(StickyNote.title, "") + " " + func.coalesce(StickyNote.content, "")
+            sticky_cond = like_filter(sticky_combined)
+            if sticky_cond is not None:
+                sticky_stmt = sticky_stmt.where(sticky_cond)
             sticky_rows = list(await db.scalars(
-                select(StickyNote).where(StickyNote.session_id.in_(sess_ids)).order_by(StickyNote.updated_at.desc())
+                sticky_stmt.order_by(StickyNote.updated_at.desc()).limit(per_table_cap)
             ))
             for note in sticky_rows:
                 combined = f"{note.title} {note.content}".strip()

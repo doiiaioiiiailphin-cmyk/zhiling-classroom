@@ -211,6 +211,11 @@ def create_app(
                 app.state.win_audio = win_audio
                 app.state.desktop = desktop
                 try:
+                    initial_settings = await settings.get()
+                    builtin_asr.set_prefer_gpu(initial_settings.enable_local_asr_gpu)
+                except Exception:
+                    pass
+                try:
                     yield
                 finally:
                     try:

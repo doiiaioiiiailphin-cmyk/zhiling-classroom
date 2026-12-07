@@ -10,7 +10,7 @@ import struct
 import sys
 import tempfile
 import wave
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
 
 from ..errors import AppError
@@ -96,9 +96,9 @@ class AudioStorage:
         except (OSError, AppError):
             return 0
 
-    def read_wav_slice(
+    def _prepare_wav_slice(
         self, session_id: str, range_header: str | None = None,
-    ) -> tuple[bytes, int, dict[str, str]]:
+    ) -> tuple[Path | None, bytes, int, int, int, dict[str, str]]:
         path = self.path(session_id)
         if not path.is_file():
             raise AppError(404, "AUDIO_NOT_FOUND", "该课堂暂无已保存的本地录音文件")
@@ -124,7 +124,7 @@ class AudioStorage:
                     if e_str != "":
                         end = min(total_size - 1, int(e_str))
                 if start >= total_size or start > end:
-                    return b"", 416, {
+                    return None, b"", 0, 0, 416, {
                         "Content-Range": f"bytes */{total_size}",
                         "Accept-Ranges": "bytes",
                     }
@@ -133,6 +133,23 @@ class AudioStorage:
         # Limit single chunk read to 4 MB so browser <audio> seeks snappily
         if status == 206 and end - start + 1 > 4 * 1024 * 1024:
             end = start + 4 * 1024 * 1024 - 1
+
+        content_len = end - start + 1
+        headers = {
+            "Accept-Ranges": "bytes",
+            "Content-Length": str(content_len),
+            "Cache-Control": "no-store",
+        }
+        if status == 206:
+            headers["Content-Range"] = f"bytes {start}-{end}/{total_size}"
+        return path, fresh_header, start, end, status, headers
+
+    def read_wav_slice(
+        self, session_id: str, range_header: str | None = None,
+    ) -> tuple[bytes, int, dict[str, str]]:
+        path, fresh_header, start, end, status, headers = self._prepare_wav_slice(session_id, range_header)
+        if path is None or status == 416:
+            return b"", status, headers
 
         chunks: list[bytes] = []
         if start < WAV_HEADER.size:
@@ -146,29 +163,56 @@ class AudioStorage:
                 fp.seek(file_start)
                 chunks.append(fp.read(read_len))
 
-        body = b"".join(chunks)
-        headers = {
-            "Accept-Ranges": "bytes",
-            "Content-Length": str(len(body)),
-            "Cache-Control": "no-store",
-        }
-        if status == 206:
-            headers["Content-Range"] = f"bytes {start}-{start + len(body) - 1}/{total_size}"
-        return body, status, headers
+        return b"".join(chunks), status, headers
+
+    def stream_wav_slice(
+        self, session_id: str, range_header: str | None = None,
+    ) -> tuple[Iterator[bytes], int, dict[str, str]]:
+        path, fresh_header, start, end, status, headers = self._prepare_wav_slice(session_id, range_header)
+        if path is None or status == 416:
+            return iter(()), status, headers
+
+        def _iter_chunks() -> Iterator[bytes]:
+            if start < WAV_HEADER.size:
+                hdr_end = min(WAV_HEADER.size - 1, end)
+                yield fresh_header[start : hdr_end + 1]
+            if end >= WAV_HEADER.size:
+                file_start = max(WAV_HEADER.size, start)
+                remaining = end - file_start + 1
+                with path.open("rb") as fp:
+                    fp.seek(file_start)
+                    while remaining > 0:
+                        chunk = fp.read(min(524_288, remaining))
+                        if not chunk:
+                            break
+                        remaining -= len(chunk)
+                        yield chunk
+
+        return _iter_chunks(), status, headers
 
     def read_pcm_window(self, session_id: str, start_ms: int, end_ms: int) -> bytes:
+        windows = self.read_pcm_windows(session_id, [(start_ms, end_ms)])
+        return windows[0] if windows else b""
+
+    def read_pcm_windows(self, session_id: str, ranges: list[tuple[int, int]]) -> list[bytes]:
+        if not ranges:
+            return []
         path = self.path(session_id)
         if not path.is_file():
             raise AppError(404, "AUDIO_NOT_FOUND", "该课堂暂无本地录音文件")
         file_size = path.stat().st_size
         pcm_total = max(0, (file_size - WAV_HEADER.size) & ~1)
-        byte_start = min(pcm_total, max(0, start_ms * BYTES_PER_MS) & ~1)
-        byte_end = min(pcm_total, max(byte_start, end_ms * BYTES_PER_MS) & ~1)
-        if byte_end <= byte_start:
-            return b""
+        out: list[bytes] = []
         with path.open("rb") as fp:
-            fp.seek(WAV_HEADER.size + byte_start)
-            return fp.read(byte_end - byte_start)
+            for start_ms, end_ms in ranges:
+                byte_start = min(pcm_total, max(0, start_ms * BYTES_PER_MS) & ~1)
+                byte_end = min(pcm_total, max(byte_start, end_ms * BYTES_PER_MS) & ~1)
+                if byte_end <= byte_start:
+                    out.append(b"")
+                    continue
+                fp.seek(WAV_HEADER.size + byte_start)
+                out.append(fp.read(byte_end - byte_start))
+        return out
 
     async def recover_deletions(self, repo: Repository):
         for pending in self.directory.glob("*.wav.deleting"):
@@ -459,6 +503,9 @@ def _resolve_ffmpeg_executable() -> str | None:
     which = shutil.which("ffmpeg")
     if which:
         return which
+    for cand in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"):
+        if Path(cand).is_file():
+            return cand
     try:
         import imageio_ffmpeg  # type: ignore
 

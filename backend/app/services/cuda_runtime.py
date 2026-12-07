@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
+import ctypes
+import importlib.util
 import logging
 import os
 from pathlib import Path
@@ -10,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import time
+import uuid
 import zipfile
 
 import httpx
@@ -46,6 +49,8 @@ CUDA_WHEEL_PYPI_BASES: tuple[str, ...] = (
 _REGISTERED_DLL_DIRS: set[str] = set()
 _DLL_DIR_HANDLES: list[object] = []
 _GPU_PROBE_CACHE: dict[str, object] | None = None
+_ANY_GPU_PROBE_CACHE: dict[str, object] | None = None
+_DIRECTML_AVAIL_CACHE: bool | None = None
 
 
 def _discover_python_nvidia_dirs() -> list[Path]:
@@ -281,6 +286,205 @@ def probe_nvidia_gpu() -> tuple[bool, str, int]:
     return has_driver, gpu_name, vram_mb
 
 
+def _classify_gpu_vendor(name: str, vendor_id: int = 0) -> str:
+    if vendor_id == 0x10DE:
+        return "nvidia"
+    if vendor_id == 0x1002 or vendor_id == 0x1022:
+        return "amd"
+    if vendor_id == 0x8086:
+        return "intel"
+    low = (name or "").lower()
+    if "nvidia" in low or "geforce" in low or "rtx" in low or "gtx" in low or "quadro" in low:
+        return "nvidia"
+    if "amd" in low or "radeon" in low or "ati " in low:
+        return "amd"
+    if "intel" in low or "arc(" in low or "arc " in low or "iris" in low or "uhd graphics" in low:
+        return "intel"
+    if "apple" in low:
+        return "apple"
+    return "other" if low else ""
+
+
+def probe_windows_dxgi_gpu() -> tuple[bool, str, int, str]:
+    """Enumerate Windows DX12 hardware adapters (NVIDIA / AMD / Intel) via DXGI without subprocesses."""
+    if sys.platform != "win32":
+        return False, "", 0, ""
+
+    class _DXGI_ADAPTER_DESC1(ctypes.Structure):
+        _fields_ = [
+            ("Description", ctypes.c_wchar * 128),
+            ("VendorId", ctypes.c_uint32),
+            ("DeviceId", ctypes.c_uint32),
+            ("SubSysId", ctypes.c_uint32),
+            ("Revision", ctypes.c_uint32),
+            ("DedicatedVideoMemory", ctypes.c_size_t),
+            ("DedicatedSystemMemory", ctypes.c_size_t),
+            ("SharedSystemMemory", ctypes.c_size_t),
+            ("AdapterLuid", ctypes.c_int64),
+            ("Flags", ctypes.c_uint32),
+        ]
+
+    dxgi = None
+    factory = ctypes.c_void_p()
+    try:
+        dxgi = ctypes.windll.LoadLibrary("dxgi.dll")
+        create_fn = dxgi.CreateDXGIFactory1
+        create_fn.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)]
+        create_fn.restype = ctypes.c_int32
+        iid_bytes = uuid.UUID("{770aae78-f26f-4dba-a829-253c83d1b387}").bytes_le
+        hr = create_fn(iid_bytes, ctypes.byref(factory))
+        if hr != 0 or not factory.value:
+            return False, "", 0, ""
+
+        # COM IDXGIFactory1 vtable slot 12 = EnumAdapters1, slot 2 = Release
+        vtbl = ctypes.cast(factory.value, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+        enum_adapters1 = ctypes.WINFUNCTYPE(
+            ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p)
+        )(vtbl[12])
+        release_factory = ctypes.WINFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p)(vtbl[2])
+
+        best: tuple[int, str, int, str] | None = None
+        for idx in range(8):
+            adapter = ctypes.c_void_p()
+            if enum_adapters1(factory, idx, ctypes.byref(adapter)) != 0 or not adapter.value:
+                break
+            try:
+                avtbl = ctypes.cast(adapter.value, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+                get_desc1 = ctypes.WINFUNCTYPE(
+                    ctypes.c_int32, ctypes.c_void_p, ctypes.POINTER(_DXGI_ADAPTER_DESC1)
+                )(avtbl[10])
+                release_adapter = ctypes.WINFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p)(avtbl[2])
+                try:
+                    desc = _DXGI_ADAPTER_DESC1()
+                    if get_desc1(adapter, ctypes.byref(desc)) == 0:
+                        is_software = bool(desc.Flags & 2)
+                        name = str(desc.Description or "").strip()
+                        if is_software or "microsoft basic render" in name.lower():
+                            continue
+                        vram_mb = int(desc.DedicatedVideoMemory // (1024 * 1024))
+                        shared_mb = int(desc.SharedSystemMemory // (1024 * 1024))
+                        effective_mb = vram_mb if vram_mb > 0 else shared_mb
+                        vendor = _classify_gpu_vendor(name, int(desc.VendorId))
+                        # Prefer discrete VRAM and hardware vendors
+                        score = vram_mb * 10 + (50 if vendor in ("nvidia", "amd", "intel") else 0)
+                        if best is None or score > best[0]:
+                            best = (score, name, effective_mb, vendor)
+                finally:
+                    release_adapter(adapter)
+            except Exception:
+                pass
+        release_factory(factory)
+        if best is not None:
+            return True, best[1], best[2], best[3]
+    except Exception:
+        pass
+    return False, "", 0, ""
+
+
+def probe_macos_gpu() -> tuple[bool, str, int, str]:
+    """Detect Apple Silicon ANE/GPU or Intel Mac GPU memory on macOS."""
+    if sys.platform != "darwin":
+        return False, "", 0, ""
+    brand = ""
+    mem_mb = 0
+    try:
+        brand = subprocess.check_output(
+            ["sysctl", "-n", "machdep.cpu.brand_string"],
+            text=True,
+            errors="ignore",
+            timeout=2,
+        ).strip()
+    except Exception:
+        brand = ""
+    try:
+        raw_mem = subprocess.check_output(
+            ["sysctl", "-n", "hw.memsize"],
+            text=True,
+            errors="ignore",
+            timeout=2,
+        ).strip()
+        if raw_mem.isdigit():
+            mem_mb = int(int(raw_mem) // (1024 * 1024))
+    except Exception:
+        mem_mb = 0
+    if "apple" in brand.lower():
+        return True, brand, mem_mb, "apple"
+    return True, brand or "macOS CoreML", mem_mb, "other"
+
+
+def probe_any_gpu() -> tuple[bool, str, int, str]:
+    """Return (detected, gpu_name, vram_mb, vendor) across NVIDIA CUDA, Windows DX12 (AMD/Intel/NVIDIA), and macOS."""
+    global _ANY_GPU_PROBE_CACHE
+    if _ANY_GPU_PROBE_CACHE is not None:
+        return (
+            bool(_ANY_GPU_PROBE_CACHE["detected"]),
+            str(_ANY_GPU_PROBE_CACHE["name"]),
+            int(_ANY_GPU_PROBE_CACHE["vramMb"]),
+            str(_ANY_GPU_PROBE_CACHE["vendor"]),
+        )
+    if sys.platform == "win32":
+        dx_det, dx_name, dx_vram, dx_vendor = probe_windows_dxgi_gpu()
+        nv_det, nv_name, nv_vram = probe_nvidia_gpu()
+        if nv_det:
+            res = (True, nv_name or dx_name or "NVIDIA CUDA GPU", nv_vram or dx_vram, "nvidia")
+        elif dx_det:
+            res = (True, dx_name, dx_vram, dx_vendor)
+        else:
+            res = (False, "", 0, "")
+    elif sys.platform == "darwin":
+        res = probe_macos_gpu()
+    else:
+        nv_det, nv_name, nv_vram = probe_nvidia_gpu()
+        res = (True, nv_name, nv_vram, "nvidia") if nv_det else (False, "", 0, "")
+
+    _ANY_GPU_PROBE_CACHE = {"detected": res[0], "name": res[1], "vramMb": res[2], "vendor": res[3]}
+    return res
+
+
+def is_directml_available() -> bool:
+    """Return True on Windows when onnxruntime-directml DirectML.dll is present without importing onnxruntime.
+
+    IMPORTANT: Importing onnxruntime-directml into a process that also uses sherpa-onnx CUDA
+    maps a second onnxruntime.dll / onnxruntime_providers_shared.dll into Win32 process space,
+    causing access violations during CUDA decode_streams. Always probe on disk only.
+    """
+    global _DIRECTML_AVAIL_CACHE
+    if _DIRECTML_AVAIL_CACHE is not None:
+        return _DIRECTML_AVAIL_CACHE
+    if sys.platform != "win32":
+        _DIRECTML_AVAIL_CACHE = False
+        return False
+    available = False
+    try:
+        spec = importlib.util.find_spec("onnxruntime")
+        if spec is not None and spec.origin:
+            capi_dir = Path(spec.origin).resolve().parent / "capi"
+            if (capi_dir / "DirectML.dll").is_file() or (capi_dir.is_dir() and any(capi_dir.glob("*dml*"))):
+                available = True
+        if not available:
+            meipass = getattr(sys, "_MEIPASS", None)
+            if meipass:
+                mp = Path(meipass)
+                if (mp / "onnxruntime" / "capi" / "DirectML.dll").is_file() or (mp / "DirectML.dll").is_file():
+                    available = True
+    except Exception:
+        available = False
+    _DIRECTML_AVAIL_CACHE = available
+    return _DIRECTML_AVAIL_CACHE
+
+
+def is_coreml_available() -> bool:
+    """Return True on macOS when sherpa_onnx is importable (supports CoreML EP on Apple Silicon & Intel)."""
+    if sys.platform != "darwin":
+        return False
+    try:
+        import sherpa_onnx  # type: ignore  # noqa: F401
+
+        return True
+    except Exception:
+        return False
+
+
 def is_cuda_runtime_ready(extra_roots: tuple[Path, ...] = ()) -> bool:
     if sys.platform != "win32":
         return False
@@ -292,22 +496,51 @@ def is_cuda_runtime_ready(extra_roots: tuple[Path, ...] = ()) -> bool:
     return len(missing) == 0
 
 
-def gpu_status(extra_roots: tuple[Path, ...] = (), *, active_provider: str | None = None) -> dict:
-    gpu_detected, gpu_name, gpu_vram = probe_nvidia_gpu()
+def gpu_status(
+    extra_roots: tuple[Path, ...] = (),
+    *,
+    active_provider: str | None = None,
+    gpu_enabled: bool = True,
+) -> dict:
+    any_detected, any_name, any_vram, vendor = probe_any_gpu()
+    nv_detected, nv_name, nv_vram = probe_nvidia_gpu()
     ep_compiled = sherpa_cuda_ep_compiled()
-    if gpu_detected and ep_compiled:
+    if nv_detected and ep_compiled:
         register_cuda_dll_dirs(extra_roots)
-    found, missing = find_cuda_dlls(extra_roots)
-    cuda_ready = gpu_detected and ep_compiled and len(missing) == 0
+    found, missing = find_cuda_dlls(extra_roots) if nv_detected else ({}, list(CUDA_REQUIRED_DLLS))
+    cuda_ready = nv_detected and ep_compiled and len(missing) == 0
     dll_dirs = sorted({str(Path(p).parent) for p in found.values()})
-    provider = active_provider or ("cuda" if cuda_ready else "cpu")
+
+    dml_ready = sys.platform == "win32" and any_detected and is_directml_available()
+    coreml_ready = sys.platform == "darwin" and is_coreml_available()
+
+    if not gpu_enabled:
+        default_provider = "cpu"
+    elif sys.platform == "win32":
+        if cuda_ready:
+            default_provider = "cuda"
+        elif dml_ready:
+            default_provider = "directml"
+        else:
+            default_provider = "cpu"
+    elif sys.platform == "darwin":
+        default_provider = "coreml" if coreml_ready else "cpu"
+    else:
+        default_provider = "cuda" if cuda_ready else "cpu"
+
+    provider = active_provider or default_provider
     return {
-        "gpuDetected": gpu_detected,
-        "gpuName": gpu_name,
-        "gpuVramMb": gpu_vram,
+        "gpuDetected": any_detected,
+        "gpuName": any_name or nv_name,
+        "gpuVramMb": any_vram or nv_vram,
+        "gpuVendor": vendor,
         "cudaProviderCompiled": ep_compiled,
         "cudaRuntimeReady": cuda_ready,
-        "missingCudaDlls": missing if gpu_detected else [],
+        "directmlReady": dml_ready,
+        "coremlReady": coreml_ready,
+        "gpuBackend": provider,
+        "gpuEnabled": bool(gpu_enabled),
+        "missingCudaDlls": missing if nv_detected else [],
         "cudaDllDirs": dll_dirs,
         "activeProvider": provider,
     }

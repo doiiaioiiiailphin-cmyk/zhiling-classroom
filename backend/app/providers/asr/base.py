@@ -12,6 +12,11 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from itertools import groupby
 
+try:
+    import numpy as _np  # type: ignore
+except ImportError:  # pragma: no cover
+    _np = None
+
 from websockets.exceptions import ConnectionClosed, ConnectionClosedOK, InvalidStatusCode, WebSocketException
 from websockets.legacy.client import Connect, WebSocketClientProtocol
 
@@ -38,7 +43,13 @@ def pcm_samples(pcm: bytes) -> array:
 
 
 def pcm_has_speech(pcm: bytes) -> bool:
-    samples = pcm_samples(pcm)
+    usable = len(pcm) & ~1
+    if usable <= 0:
+        return False
+    if _np is not None:
+        arr = _np.frombuffer(pcm, dtype="<i2", count=usable // 2)
+        return bool(int(_np.abs(arr.astype(_np.int32)).sum()) >= arr.size * 150)
+    samples = pcm_samples(pcm[:usable])
     return bool(samples and sum(abs(sample) for sample in samples) >= len(samples) * 150)
 
 

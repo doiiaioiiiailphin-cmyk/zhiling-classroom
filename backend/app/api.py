@@ -27,7 +27,7 @@ from .schemas import (
     NativeAudioDevices, QaSandboxRuntimeStatus, SearchHitItem, SegmentExplanation, SessionAttachmentItem,
     SessionCard, SessionCreate, SessionExportRequest, SessionPatch, SpeakerRename, StickyNoteBatchOpenPatch,
     StickyNoteCreate, StickyNoteItem, StickyNotePatch, UpdateApplyResult, UpdateCheckResult,
-    UtteranceBatchDeleteRequest, UtteranceDeleteResult, UtteranceItem, UtterancePatch, Workspace,
+    UtteranceBatchDeleteRequest, UtteranceDeleteResult, UtteranceItem, UtterancePatch, VideoMuxRequest, Workspace,
 )
 from .services.exporter import export_session_document
 from .services.sandbox import SAFE_INLINE_IMAGE_MIMES
@@ -185,11 +185,11 @@ async def export_session(sessionId: str, body: SessionExportRequest, request: Re
 
 
 @router.get("/sessions/{sessionId}/audio")
-async def get_session_audio(sessionId: str, request: Request, repo: Repo) -> Response:
+async def get_session_audio(sessionId: str, request: Request, repo: Repo) -> StreamingResponse:
     await repo.stream_state(sessionId)
     range_hdr = request.headers.get("range")
-    body, status, headers = request.app.state.audio.read_wav_slice(sessionId, range_hdr)
-    return Response(content=body, status_code=status, media_type="audio/wav", headers=headers)
+    chunks, status, headers = request.app.state.audio.stream_wav_slice(sessionId, range_hdr)
+    return StreamingResponse(chunks, status_code=status, media_type="audio/wav", headers=headers)
 
 
 @router.post("/sessions/{sessionId}/export-audio/stream")
@@ -197,12 +197,15 @@ async def export_session_audio_stream(
     sessionId: str, body: AudioExportRequest, request: Request, repo: Repo
 ) -> StreamingResponse:
     ws = await repo.workspace(sessionId)
+    settings = await request.app.state.settings.get()
     events = request.app.state.media_export.prepare_audio_export_stream(
         sessionId,
         request.app.state.audio,
         denoise=bool(body.denoise),
         client=request.app.state.http,
         suggested_title=ws.session.title,
+        output_format=body.format,
+        prefer_gpu=bool(settings.enable_local_asr_gpu),
     )
     return StreamingResponse(sse_encode(events), media_type="text/event-stream", headers=SSE_HEADERS)
 
@@ -215,10 +218,25 @@ async def init_media_export_upload(body: MediaExportUploadInit, request: Request
 
 
 @router.post("/media-exports/{jobId}/chunk")
-async def upload_media_export_chunk(jobId: str, request: Request) -> Data[dict]:
+async def upload_media_export_chunk(
+    jobId: str,
+    request: Request,
+    offset: Annotated[int | None, Query(ge=0)] = None,
+) -> Data[dict]:
     chunk = await request.body()
-    size = request.app.state.media_export.append_upload_chunk(jobId, chunk)
+    size = request.app.state.media_export.append_upload_chunk(jobId, chunk, offset=offset)
     return Data(data={"jobId": jobId, "sizeBytes": size})
+
+
+@router.post("/media-exports/mux-video/stream")
+async def mux_exported_video_stream(body: VideoMuxRequest, request: Request) -> StreamingResponse:
+    events = request.app.state.media_export.mux_video_with_audio_stream(
+        video_job_id=body.video_job_id,
+        audio_job_id=body.audio_job_id,
+        filename=body.filename,
+        duration_ms=body.duration_ms,
+    )
+    return StreamingResponse(sse_encode(events), media_type="text/event-stream", headers=SSE_HEADERS)
 
 
 @router.get("/media-exports/{jobId}/download")
@@ -520,6 +538,8 @@ async def put_settings(body: AppSettings, request: Request, response: Response) 
     response.headers["Cache-Control"] = "no-store"
     saved = await request.app.state.settings.put(body)
     request.app.state.desktop.update_hotkeys(saved.desktop_hotkeys)
+    if hasattr(request.app.state.builtin_asr, "set_prefer_gpu"):
+        request.app.state.builtin_asr.set_prefer_gpu(saved.enable_local_asr_gpu)
     return Data(data=saved)
 
 

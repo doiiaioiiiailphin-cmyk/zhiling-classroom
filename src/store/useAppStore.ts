@@ -8,8 +8,9 @@ let activeChatAbortController: AbortController | null = null;
 let activeAudioImportAbortController: AbortController | null = null;
 const activeMediaAbortControllers = new Map<string, AbortController>();
 import { resolveLocalAsrModelId } from '../constants/providers';
-import { AddonDownloadCancelled, api, ApiRequestError, IS_MOCK_MODE } from '../services/api';
+import { AddonDownloadCancelled, API_BASE_URL, api, ApiRequestError, IS_MOCK_MODE } from '../services/api';
 import { classroomSocket } from '../services/classroomSocket';
+import { formatEtaSeconds } from '../utils/formatEta';
 import {
   captureAndroidBlackboardPhoto,
   getAndroidBridge,
@@ -50,6 +51,7 @@ import type {
   StudyNoteGenerationState,
   UpdateCheckResult,
   UpdateDownloadProgress,
+  UtteranceItem,
   UtterancePatch,
   VideoExportOptions,
 } from '../types/domain';
@@ -346,6 +348,10 @@ interface AppStoreState {
   sessionNotesById: Record<string, SessionStudyNote>;
   sessionFlashcardsById: Record<string, FlashcardItem[]>;
   exportingBySession: Record<string, boolean>;
+  backgroundRefiningBySession: Record<
+    string,
+    { total: number; remaining: number; processed: number; etaSeconds?: number }
+  >;
   audioImportState: AudioImportTaskState;
 
   // Actions
@@ -620,7 +626,8 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     totalBytes: number,
     execute: (
       onProgress: (p: AudioImportProgress) => void,
-      signal: AbortSignal
+      signal: AbortSignal,
+      onSessionCreated: (session: ClassSessionCard) => void
     ) => Promise<SessionWorkspacePayload>
   ): Promise<void> => {
     const controller = new AbortController();
@@ -630,6 +637,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         running: true,
         fileName,
         title: finalTitle,
+        sessionId: null,
         progress: {
           stage: 'decoding',
           downloadedBytes: 0,
@@ -647,6 +655,31 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       percent: 5,
     });
 
+    const handleSessionCreated = (sessionCard: ClassSessionCard) => {
+      set((state) => ({
+        audioImportState: {
+          ...state.audioImportState,
+          sessionId: sessionCard.id,
+        },
+        sessions: [
+          sessionCard,
+          ...state.sessions.filter((s) => s.id !== sessionCard.id),
+        ],
+      }));
+      const curState = get().audioImportState.progress;
+      const etaText = formatEtaSeconds(curState?.etaSeconds);
+      const baseDetail = curState?.detail || describeImportStage(curState?.stage);
+      upsertBackgroundTask({
+        id: 'audio-import',
+        kind: 'audio-import',
+        title: `导入音视频 · ${sessionCard.title || finalTitle}`,
+        detail: etaText ? `${etaText} · ${baseDetail}` : baseDetail,
+        status: 'running',
+        percent: curState?.percent ?? 14,
+        sessionId: sessionCard.id,
+      });
+    };
+
     try {
       if (!(await get().ensureBuiltinAsrReady())) {
         set({
@@ -654,6 +687,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
             running: false,
             fileName: '',
             title: '',
+            sessionId: null,
             progress: null,
           },
         });
@@ -661,34 +695,46 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         return;
       }
 
-      const payload = await execute((p) => {
-        set((state) => ({
-          audioImportState: {
-            ...state.audioImportState,
-            progress: p,
-          },
-        }));
-        upsertBackgroundTask({
-          id: 'audio-import',
-          kind: 'audio-import',
-          title: `导入音视频 · ${finalTitle}`,
-          detail: p.detail || describeImportStage(p.stage),
-          status: 'running',
-          percent: p.percent,
-        });
-      }, controller.signal);
+      const payload = await execute(
+        (p) => {
+          const activeImportSessionId = get().audioImportState.sessionId ?? undefined;
+          set((state) => ({
+            audioImportState: {
+              ...state.audioImportState,
+              progress: p,
+            },
+          }));
+          const etaText = formatEtaSeconds(p.etaSeconds);
+          const baseDetail = p.detail || describeImportStage(p.stage);
+          upsertBackgroundTask({
+            id: 'audio-import',
+            kind: 'audio-import',
+            title: `导入音视频 · ${finalTitle}`,
+            detail: etaText ? `${etaText} · ${baseDetail}` : baseDetail,
+            status: 'running',
+            percent: p.percent,
+            ...(activeImportSessionId ? { sessionId: activeImportSessionId } : {}),
+          });
+        },
+        controller.signal,
+        handleSessionCreated
+      );
 
       const wasModalOpen = get().importAudioModalOpen;
+      const alreadyViewingThisSession =
+        get().activeView === 'classroom' && get().activeSession?.id === payload.session.id;
       set({
         audioImportState: {
           running: false,
           fileName: '',
           title: '',
+          sessionId: null,
           progress: null,
         },
       });
 
-      if (wasModalOpen) {
+      clearPendingFinalQueue();
+      if (wasModalOpen || alreadyViewingThisSession) {
         classroomSocket.connect(payload.session.id, handleServerEvent);
         set((state) => ({
           importAudioModalOpen: false,
@@ -713,7 +759,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           activeView: 'classroom',
         }));
         removeBackgroundTask('audio-import');
-        showNotice('info', `已导入音频并完成「${payload.session.title}」转写分段`);
+        showNotice('info', `已导入音频并完成「${payload.session.title}」转写导入`);
       } else {
         set((state) => ({
           sessions: [
@@ -725,7 +771,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           id: 'audio-import',
           kind: 'audio-import',
           title: `导入音视频 · ${payload.session.title}`,
-          detail: '转写分段已完成，点击进入课堂',
+          detail: '转写导入已完成，点击进入课堂',
           status: 'completed',
           percent: 100,
           sessionId: payload.session.id,
@@ -744,6 +790,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           running: false,
           fileName: '',
           title: '',
+          sessionId: null,
           progress: null,
         },
       });
@@ -799,7 +846,87 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     await continuation();
   };
 
+  let pendingFinalQueue: Array<{ segmentId: string; utterance: UtteranceItem }> = [];
+  let pendingFinalTimer: number | null = null;
+
+  const clearPendingFinalQueue = () => {
+    if (pendingFinalTimer !== null) {
+      window.clearTimeout(pendingFinalTimer);
+      pendingFinalTimer = null;
+    }
+    pendingFinalQueue = [];
+  };
+
+  const flushPendingFinalQueue = () => {
+    if (pendingFinalTimer !== null) {
+      window.clearTimeout(pendingFinalTimer);
+      pendingFinalTimer = null;
+    }
+    if (pendingFinalQueue.length === 0) return;
+    const batch = pendingFinalQueue;
+    pendingFinalQueue = [];
+
+    set((state) => {
+      let nextSegments = state.segments;
+      const bySeg = new Map<string, UtteranceItem[]>();
+      for (const item of batch) {
+        const list = bySeg.get(item.segmentId);
+        if (list) {
+          list.push(item.utterance);
+        } else {
+          bySeg.set(item.segmentId, [item.utterance]);
+        }
+      }
+
+      const matchedSegIds = new Set<string>();
+      nextSegments = state.segments.map((seg) => {
+        const incoming = bySeg.get(seg.id);
+        if (!incoming) return seg;
+        matchedSegIds.add(seg.id);
+        const existingIds = new Set(seg.utterances.map((u) => u.id));
+        const deduped = incoming.filter((u) => {
+          if (existingIds.has(u.id)) return false;
+          existingIds.add(u.id);
+          return true;
+        });
+        if (deduped.length === 0) return seg;
+        return {
+          ...seg,
+          utterances: [...seg.utterances, ...deduped],
+          detailedExplanation: undefined,
+        };
+      });
+
+      const unmatched: KnowledgeSegment[] = [];
+      let orderIdx = nextSegments.length;
+      for (const [segId, incoming] of bySeg.entries()) {
+        if (matchedSegIds.has(segId)) continue;
+        orderIdx += 1;
+        unmatched.push({
+          id: segId,
+          sessionId: state.activeSession?.id ?? '',
+          orderIndex: orderIdx,
+          topicTitle: '课堂转写',
+          utterances: incoming,
+          highlights: [],
+        });
+      }
+      if (unmatched.length > 0) {
+        nextSegments = [...nextSegments, ...unmatched];
+      }
+
+      return {
+        livePartialUtterance: null,
+        segments: nextSegments,
+        hasAudio: state.settings?.autoSaveSession ? true : state.hasAudio,
+      };
+    });
+  };
+
   const handleServerEvent = (event: ClassroomServerEvent) => {
+    if (event.type !== 'utterance.final') {
+      flushPendingFinalQueue();
+    }
     switch (event.type) {
       case 'utterance.partial':
         set({
@@ -811,36 +938,15 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         break;
 
       case 'utterance.final':
-        set((state) => {
-          const exists = state.segments.some((s) => s.id === event.payload.segmentId);
-          const nextSegments: KnowledgeSegment[] = exists
-            ? state.segments.map((seg) =>
-                seg.id === event.payload.segmentId
-                  ? {
-                      ...seg,
-                      utterances: [...seg.utterances, event.payload.utterance],
-                      detailedExplanation: undefined,
-                    }
-                  : seg
-              )
-            : [
-                ...state.segments,
-                {
-                  id: event.payload.segmentId,
-                  sessionId: state.activeSession?.id ?? '',
-                  orderIndex: state.segments.length + 1,
-                  topicTitle: '课堂转写',
-                  utterances: [event.payload.utterance],
-                  highlights: [],
-                },
-              ];
-
-          return {
-            livePartialUtterance: null,
-            segments: nextSegments,
-            hasAudio: state.settings?.autoSaveSession ? true : state.hasAudio,
-          };
+        pendingFinalQueue.push({
+          segmentId: event.payload.segmentId,
+          utterance: event.payload.utterance,
         });
+        if (pendingFinalQueue.length >= 25) {
+          flushPendingFinalQueue();
+        } else if (pendingFinalTimer === null) {
+          pendingFinalTimer = window.setTimeout(flushPendingFinalQueue, 50);
+        }
         break;
 
       case 'utterance.updated':
@@ -918,6 +1024,27 @@ export const useAppStore = create<AppStoreState>((set, get) => {
               }
             : {}
         );
+        break;
+
+      case 'refining.progress':
+        set((state) => {
+          const sid = state.activeSession?.id;
+          if (!sid) return {};
+          const next = { ...state.backgroundRefiningBySession };
+          if (event.payload.remaining <= 0) {
+            delete next[sid];
+          } else {
+            next[sid] = {
+              total: event.payload.total,
+              remaining: event.payload.remaining,
+              processed: event.payload.processed,
+              ...(typeof event.payload.etaSeconds === 'number'
+                ? { etaSeconds: event.payload.etaSeconds }
+                : {}),
+            };
+          }
+          return { backgroundRefiningBySession: next };
+        });
         break;
 
       case 'error': {
@@ -1029,10 +1156,12 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     sessionNotesById: {},
     sessionFlashcardsById: {},
     exportingBySession: {},
+    backgroundRefiningBySession: {},
     audioImportState: {
       running: false,
       fileName: '',
       title: '',
+      sessionId: null,
       progress: null,
     },
     appUpdate: {
@@ -1173,7 +1302,8 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           }
           break;
         case 'audio-import':
-          if (task.status === 'completed' && task.sessionId) {
+          if (task.sessionId) {
+            set({ importAudioModalOpen: false });
             void get().openClassroom(task.sessionId);
           } else {
             set({ importAudioModalOpen: true });
@@ -1774,6 +1904,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           payload.session.status === 'recording'
             ? { ...payload.session, status: 'paused' }
             : payload.session;
+        clearPendingFinalQueue();
         classroomSocket.connect(sessionId, handleServerEvent);
         set({
           activeSession: normalizedSession,
@@ -1836,6 +1967,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         // ignore
       }
       const current = get().activeSession;
+      clearPendingFinalQueue();
       if (current) {
         classroomSocket.sendCommand({ type: 'recording.stop' });
         classroomSocket.disconnect();
@@ -2418,27 +2550,38 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           sessionId,
           options.denoise,
           (info) => {
-            const weight = options.format === 'wav' ? 0.96 : 0.45;
+            const weight = info.stage === 'encoding' || options.format === 'wav' ? 0.96 : 0.78;
+            const etaText = formatEtaSeconds(info.etaSeconds);
             upsertBackgroundTask({
               id: taskId,
               kind: 'audio-export',
               title: taskTitle,
-              detail: info.message,
+              detail: etaText ? `${etaText} · ${info.message}` : info.message,
               status: 'running',
               percent: Math.min(96, Math.max(2, Math.round(info.percent * weight))),
               sessionId,
               modalTab: 'media',
             });
           },
-          controller.signal
+          controller.signal,
+          options.format
         );
 
-        const safeStem = result.filename.replace(/\.wav$/i, '');
+        const safeStem = result.filename.replace(/\.(wav|mp3|m4a)$/i, '');
         const finalFilename = `${safeStem}.${options.format}`;
         const bridge = getDesktopBridge();
         const androidBridge = getAndroidBridge();
+        const backendAlreadyEncoded =
+          result.format === options.format ||
+          result.filename.toLowerCase().endsWith(`.${options.format}`);
 
-        if (options.format === 'wav') {
+        if (options.format === 'wav' || backendAlreadyEncoded) {
+          const outMime =
+            options.format === 'mp3'
+              ? 'audio/mpeg'
+              : options.format === 'm4a'
+                ? 'audio/mp4'
+                : 'audio/wav';
           stagedJobId = IS_MOCK_MODE ? undefined : result.jobId;
           if (bridge?.save_exported_media_job && !IS_MOCK_MODE) {
             const savedPath = await bridge.save_exported_media_job(finalFilename, result.jobId);
@@ -2447,7 +2590,9 @@ export const useAppStore = create<AppStoreState>((set, get) => {
                 id: taskId,
                 kind: 'audio-export',
                 title: taskTitle,
-                detail: savedPath ? `已保存 ${finalFilename}` : 'WAV 已就绪，点击「查看」可再次保存',
+                detail: savedPath
+                  ? `已保存 ${finalFilename}`
+                  : `${extLabel} 已就绪，点击「查看」可再次保存`,
                 status: 'completed',
                 percent: 100,
                 sessionId,
@@ -2459,13 +2604,13 @@ export const useAppStore = create<AppStoreState>((set, get) => {
               return;
             }
           }
-          const wavBuf = await api.fetchExportedAudioBuffer(result, controller.signal);
-          const wavBlob = new Blob([wavBuf], { type: 'audio/wav' });
+          const exportedBuf = await api.fetchExportedAudioBuffer(result, controller.signal);
+          const exportedBlob = new Blob([exportedBuf], { type: outMime });
           if (androidBridge?.shareExportedFile) {
-            const b64 = await blobToBase64(wavBlob);
-            androidBridge.shareExportedFile(finalFilename, 'audio/wav', b64);
+            const b64 = await blobToBase64(exportedBlob);
+            androidBridge.shareExportedFile(finalFilename, outMime, b64);
           } else {
-            triggerBlobDownload(wavBlob, finalFilename);
+            triggerBlobDownload(exportedBlob, finalFilename);
           }
           upsertBackgroundTask({
             id: taskId,
@@ -2483,7 +2628,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           return;
         }
 
-        // MP3 或 M4A：读取后端（原声/降噪）WAV 后在前端轻量分片编码
+        // 兜底：若运行环境未内置原生 FFmpeg/LAME，则退回前端轻量分片编码
         upsertBackgroundTask({
           id: taskId,
           kind: 'audio-export',
@@ -2647,6 +2792,8 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       });
 
       let stagedJobId: string | undefined;
+      let stagedVideoJobId: string | undefined;
+      let sourceAudioJobId: string | undefined;
       try {
         const [ws, audioResult] = await Promise.all([
           api.getSessionWorkspace(sessionId),
@@ -2669,10 +2816,164 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           ),
         ]);
 
+        sourceAudioJobId = audioResult.jobId;
+        const safeStem = (ws.session.title || '课堂视频').replace(/[\\/:*?"<>|]/g, '_');
+        const bridge = getDesktopBridge();
+        const androidBridge = getAndroidBridge();
+
+        let rendered: Awaited<ReturnType<typeof renderClassroomVideo>> | null = null;
+        let muxedJob: {
+          jobId: string;
+          filename: string;
+          sizeBytes: number;
+          durationMs: number;
+          downloadUrl: string;
+        } | null = null;
+
+        if (
+          !IS_MOCK_MODE &&
+          audioResult.ffmpegAvailable &&
+          !androidBridge?.shareExportedFile &&
+          typeof VideoEncoder !== 'undefined'
+        ) {
+          const videoUpload = await api.initMediaExportUpload(`${safeStem}.video.mp4`, 'video/mp4');
+          stagedVideoJobId = videoUpload.jobId;
+          try {
+            rendered = await renderClassroomVideo({
+              workspace: ws,
+              durationMs: audioResult.durationMs,
+              options,
+              signal: controller.signal,
+              streamWriter: async (data, position) => {
+                await api.uploadMediaExportChunk(
+                  videoUpload.jobId,
+                  new Blob([data.slice()]),
+                  controller.signal,
+                  position
+                );
+              },
+              onProgress: (rp) => {
+                const overall =
+                  rp.stage === 'preparing'
+                    ? 24
+                    : rp.stage === 'muxing'
+                      ? 87
+                      : 24 + Math.round(rp.percent * 0.62);
+                const detailText =
+                  rp.stage === 'muxing'
+                    ? '正在完成视频轨道分片上传...'
+                    : `正在流式渲染 ${rp.currentFrame}/${rp.totalFrames} 帧 (${options.aspectRatio})...`;
+                upsertBackgroundTask({
+                  id: taskId,
+                  kind: 'video-export',
+                  title: taskTitle,
+                  detail: detailText,
+                  status: 'running',
+                  percent: Math.min(88, Math.max(24, overall)),
+                  sessionId,
+                  modalTab: 'media',
+                });
+              },
+            });
+
+            const targetMp4Name = `${safeStem}-${options.aspectRatio.replace(':', 'x')}.mp4`;
+            muxedJob = await api.streamMuxExportedVideo(
+              {
+                videoJobId: videoUpload.jobId,
+                audioJobId: audioResult.jobId,
+                filename: targetMp4Name,
+                durationMs: audioResult.durationMs,
+              },
+              (mp) => {
+                const etaText =
+                  typeof mp.etaSeconds === 'number' && mp.etaSeconds > 0
+                    ? `（预计剩余 ${formatEtaSeconds(mp.etaSeconds)}）`
+                    : '';
+                upsertBackgroundTask({
+                  id: taskId,
+                  kind: 'video-export',
+                  title: taskTitle,
+                  detail: `${mp.message}${etaText}`,
+                  status: 'running',
+                  percent: Math.min(97, 88 + Math.round(mp.percent * 0.09)),
+                  sessionId,
+                  modalTab: 'media',
+                });
+              },
+              controller.signal
+            );
+            stagedJobId = muxedJob.jobId;
+            void api.deleteMediaExportJob(videoUpload.jobId);
+            stagedVideoJobId = undefined;
+            void api.deleteMediaExportJob(audioResult.jobId);
+            sourceAudioJobId = undefined;
+          } catch (err) {
+            void api.deleteMediaExportJob(videoUpload.jobId);
+            stagedVideoJobId = undefined;
+            if (!(err instanceof Error && err.message === 'WEBCODECS_UNSUPPORTED')) {
+              throw err;
+            }
+          }
+        }
+
+        if (muxedJob) {
+          const finalFilename = muxedJob.filename;
+          if (bridge?.save_exported_media_job) {
+            const savedPath = await bridge.save_exported_media_job(finalFilename, muxedJob.jobId);
+            if (savedPath === null) {
+              const link = document.createElement('a');
+              link.href = `${API_BASE_URL}${muxedJob.downloadUrl.replace(/^\/api\/v1/, '')}`;
+              link.download = finalFilename;
+              document.body.appendChild(link);
+              link.click();
+              link.remove();
+            }
+            upsertBackgroundTask({
+              id: taskId,
+              kind: 'video-export',
+              title: taskTitle,
+              detail: savedPath
+                ? `已保存 ${finalFilename}`
+                : savedPath === null
+                  ? `已导出 ${finalFilename}`
+                  : '视频渲染完成，点击「查看」可再次保存',
+              status: 'completed',
+              percent: 100,
+              sessionId,
+              modalTab: 'media',
+              mediaJobId: muxedJob.jobId,
+              mediaFilename: finalFilename,
+            });
+            if (savedPath || savedPath === null) showNotice('info', `已导出视频 ${finalFilename}`);
+          } else {
+            const link = document.createElement('a');
+            link.href = `${API_BASE_URL}${muxedJob.downloadUrl.replace(/^\/api\/v1/, '')}`;
+            link.download = finalFilename;
+            document.body.appendChild(link);
+            link.click();
+            link.remove();
+            upsertBackgroundTask({
+              id: taskId,
+              kind: 'video-export',
+              title: taskTitle,
+              detail: `已导出 ${finalFilename}`,
+              status: 'completed',
+              percent: 100,
+              sessionId,
+              modalTab: 'media',
+              mediaJobId: muxedJob.jobId,
+              mediaFilename: finalFilename,
+            });
+            showNotice('info', `已导出视频 ${finalFilename}`);
+          }
+          return;
+        }
+
         const wavBuf = await api.fetchExportedAudioBuffer(audioResult, controller.signal);
         void api.deleteMediaExportJob(audioResult.jobId);
+        sourceAudioJobId = undefined;
 
-        const rendered = await renderClassroomVideo({
+        rendered = await renderClassroomVideo({
           workspace: ws,
           wavBuffer: wavBuf,
           options,
@@ -2701,10 +3002,11 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           },
         });
 
-        const safeStem = (ws.session.title || '课堂视频').replace(/[\\/:*?"<>|]/g, '_');
+        const renderedBlob = rendered.blob;
+        if (!renderedBlob) {
+          throw new Error('视频导出结果为空');
+        }
         const finalFilename = `${safeStem}-${options.aspectRatio.replace(':', 'x')}.${rendered.extension}`;
-        const bridge = getDesktopBridge();
-        const androidBridge = getAndroidBridge();
 
         if (bridge?.save_exported_media_job && !IS_MOCK_MODE) {
           upsertBackgroundTask({
@@ -2720,19 +3022,19 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           const init = await api.initMediaExportUpload(finalFilename, rendered.mimeType);
           stagedJobId = init.jobId;
           const sliceSize = 2 * 1024 * 1024;
-          for (let off = 0; off < rendered.blob.size; off += sliceSize) {
+          for (let off = 0; off < renderedBlob.size; off += sliceSize) {
             if (controller.signal.aborted) {
               throw new DOMException('已取消导出', 'AbortError');
             }
             await api.uploadMediaExportChunk(
               init.jobId,
-              rendered.blob.slice(off, Math.min(rendered.blob.size, off + sliceSize)),
+              renderedBlob.slice(off, Math.min(renderedBlob.size, off + sliceSize)),
               controller.signal
             );
           }
           const savedPath = await bridge.save_exported_media_job(finalFilename, init.jobId);
           if (savedPath === null) {
-            const url = URL.createObjectURL(rendered.blob);
+            const url = URL.createObjectURL(renderedBlob);
             const link = document.createElement('a');
             link.href = url;
             link.download = finalFilename;
@@ -2759,7 +3061,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           });
           if (savedPath || savedPath === null) showNotice('info', `已导出视频 ${finalFilename}`);
         } else if (androidBridge?.shareExportedFile) {
-          const b64 = await blobToBase64(rendered.blob);
+          const b64 = await blobToBase64(renderedBlob);
           androidBridge.shareExportedFile(finalFilename, rendered.mimeType, b64);
           upsertBackgroundTask({
             id: taskId,
@@ -2773,7 +3075,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           });
           showNotice('info', `已导出视频 ${finalFilename}`);
         } else {
-          const url = URL.createObjectURL(rendered.blob);
+          const url = URL.createObjectURL(renderedBlob);
           const link = document.createElement('a');
           link.href = url;
           link.download = finalFilename;
@@ -2794,8 +3096,10 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           showNotice('info', `已导出视频 ${finalFilename}`);
         }
       } catch (err) {
+        if (stagedVideoJobId) void api.deleteMediaExportJob(stagedVideoJobId);
+        if (sourceAudioJobId) void api.deleteMediaExportJob(sourceAudioJobId);
+        if (stagedJobId) void api.deleteMediaExportJob(stagedJobId);
         if (err instanceof DOMException && err.name === 'AbortError') {
-          if (stagedJobId) void api.deleteMediaExportJob(stagedJobId);
           return;
         }
         const msg = err instanceof Error ? err.message : '课堂视频渲染导出失败';
@@ -3260,7 +3564,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         file.name,
         finalTitle,
         file.size,
-        async (onProgress, signal) => {
+        async (onProgress, signal, onSessionCreated) => {
           upsertBackgroundTask({
             id: 'audio-import',
             kind: 'audio-import',
@@ -3301,7 +3605,8 @@ export const useAppStore = create<AppStoreState>((set, get) => {
             },
             onProgress,
             undefined,
-            signal
+            signal,
+            onSessionCreated
           );
         }
       );
@@ -3315,7 +3620,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         localFile.name,
         finalTitle,
         localFile.size,
-        async (onProgress, signal) => {
+        async (onProgress, signal, onSessionCreated) => {
           upsertBackgroundTask({
             id: 'audio-import',
             kind: 'audio-import',
@@ -3334,7 +3639,8 @@ export const useAppStore = create<AppStoreState>((set, get) => {
             },
             onProgress,
             undefined,
-            signal
+            signal,
+            onSessionCreated
           );
         }
       );

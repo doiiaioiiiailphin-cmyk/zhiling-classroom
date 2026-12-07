@@ -1,8 +1,9 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { FileAudio, Loader2, Upload } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
 import type { AudioImportProgress } from '../../types/domain';
 import { getDesktopBridge } from '../../utils/desktopBridge';
+import { formatEtaSeconds } from '../../utils/formatEta';
 import { Modal } from '../ui/Modal';
 
 interface SelectedLocalMedia {
@@ -35,11 +36,21 @@ export const ImportAudioModal: React.FC = () => {
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [selectedLocalFile, setSelectedLocalFile] = useState<SelectedLocalMedia | null>(null);
   const [titleDraft, setTitleDraft] = useState('');
+  const [stopBtnHovered, setStopBtnHovered] = useState(false);
+  const [confirmStopOpen, setConfirmStopOpen] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   const importing = audioImportState.running;
   const progress = audioImportState.progress;
+  const etaText = formatEtaSeconds(progress?.etaSeconds);
   const activeSelection = selectedLocalFile ?? selectedFile;
+
+  useEffect(() => {
+    if (!importing) {
+      setStopBtnHovered(false);
+      setConfirmStopOpen(false);
+    }
+  }, [importing]);
 
   const handlePickFile = (file: File | undefined | null) => {
     if (!file) return;
@@ -206,19 +217,15 @@ export const ImportAudioModal: React.FC = () => {
                 style={{ width: `${Math.min(100, Math.max(5, progress?.percent ?? 5))}%` }}
               />
             </div>
+            {etaText && (
+              <div className="flex items-center justify-end text-[12px] text-[#646A73] tabular-nums">
+                <span>{etaText}</span>
+              </div>
+            )}
           </div>
         )}
 
         <div className="flex flex-col-reverse sm:flex-row sm:items-center sm:justify-end gap-2.5 sm:gap-3 pt-1">
-          {importing && (
-            <button
-              type="button"
-              onClick={() => cancelAudioImport()}
-              className="min-h-10 py-2 px-4 w-full sm:w-auto rounded-lg border border-[#F5C2C0] bg-white hover:bg-[#FEECEC] text-[14px] font-medium text-[#D83931] inline-flex items-center justify-center whitespace-nowrap cursor-pointer sm:mr-auto"
-            >
-              取消导入
-            </button>
-          )}
           <button
             type="button"
             onClick={() => setImportAudioModalOpen(false)}
@@ -226,23 +233,70 @@ export const ImportAudioModal: React.FC = () => {
           >
             {importing ? '后台处理' : '取消'}
           </button>
-          <button
-            type="button"
-            disabled={!activeSelection || importing}
-            onClick={() => void handleStartImport()}
-            className="min-h-10 py-2 px-5 w-full sm:w-auto rounded-lg bg-[#1456F0] hover:bg-[#3370FF] disabled:opacity-50 text-white text-[14px] font-medium inline-flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer"
-          >
-            {importing ? (
-              <>
-                <Loader2 className="w-4 h-4 animate-spin shrink-0" />
-                <span>正在转写导入...</span>
-              </>
-            ) : (
+          {importing ? (
+            <button
+              type="button"
+              onMouseEnter={() => setStopBtnHovered(true)}
+              onMouseLeave={() => setStopBtnHovered(false)}
+              onClick={() => setConfirmStopOpen(true)}
+              className={`min-h-10 py-2 px-4 w-full sm:w-[176px] rounded-lg text-white text-[14px] font-medium inline-flex items-center justify-center gap-2 text-center whitespace-nowrap transition-colors cursor-pointer ${
+                stopBtnHovered ? 'bg-[#D83931] hover:bg-[#C22B24]' : 'bg-[#1456F0]'
+              }`}
+            >
+              {stopBtnHovered ? (
+                <span>停止任务</span>
+              ) : (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                  <span>正在转写导入...</span>
+                </>
+              )}
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={!activeSelection}
+              onClick={() => void handleStartImport()}
+              className="min-h-10 py-2 px-4 w-full sm:w-[176px] rounded-lg bg-[#1456F0] hover:bg-[#3370FF] disabled:opacity-50 text-white text-[14px] font-medium inline-flex items-center justify-center gap-2 text-center whitespace-nowrap cursor-pointer"
+            >
               <span>开始导入并生成课堂</span>
-            )}
-          </button>
+            </button>
+          )}
         </div>
       </div>
+
+      <Modal
+        open={confirmStopOpen && importing}
+        onClose={() => setConfirmStopOpen(false)}
+        title="停止转写任务"
+        widthClass="max-w-sm"
+      >
+        <div className="p-5 space-y-4">
+          <p className="text-[14px] text-[#4E5969] leading-relaxed">
+            确定要停止当前转写导入任务吗？已转写完成的内容和课堂记录会保留，不会丢失。
+          </p>
+          <div className="flex items-center justify-end gap-2.5">
+            <button
+              type="button"
+              onClick={() => setConfirmStopOpen(false)}
+              className="min-h-9 px-4 rounded-lg border border-[#DEE0E3] bg-white hover:bg-[#F2F3F5] text-[14px] font-medium text-[#1F2329] cursor-pointer"
+            >
+              继续运行
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setConfirmStopOpen(false);
+                setStopBtnHovered(false);
+                cancelAudioImport();
+              }}
+              className="min-h-9 px-4 rounded-lg bg-[#D83931] hover:bg-[#C22B24] text-white text-[14px] font-medium cursor-pointer"
+            >
+              确认停止
+            </button>
+          </div>
+        </div>
+      </Modal>
     </Modal>
   );
 };

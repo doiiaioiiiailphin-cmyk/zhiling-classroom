@@ -24,13 +24,22 @@ if ($LASTEXITCODE -ne 0) {
     throw "前端构建失败"
 }
 
-Write-Host "[3/4] 准备 Windows 桌面包依赖（含 CUDA GPU 版 sherpa-onnx 引擎）..." -ForegroundColor Cyan
+Write-Host "[3/4] 准备 Windows 桌面包依赖（含 CUDA + DirectML 通用 GPU 版推理引擎）..." -ForegroundColor Cyan
 $BaseReqs = Get-Content "$Root\backend\requirements-runtime.txt" | Where-Object {
-    $_ -and ($_ -notmatch '^\s*#') -and ($_ -notmatch '^\s*sherpa-onnx\b')
+    $_ -and ($_ -notmatch '^\s*#') -and ($_ -notmatch '^\s*sherpa-onnx\b') -and ($_ -notmatch '^\s*onnxruntime\b')
 }
 python -m pip install @BaseReqs pywebview pyinstaller
 if ($LASTEXITCODE -ne 0) {
     throw "依赖安装失败"
+}
+python -c "import onnxruntime as ort; raise SystemExit(0 if 'DmlExecutionProvider' in ort.get_available_providers() else 1)"
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "正在安装 Windows 通用 DirectML GPU 运行时 (兼容 AMD / Intel / NVIDIA)..." -ForegroundColor Yellow
+    python -m pip uninstall -y onnxruntime onnxruntime-gpu
+    python -m pip install --no-cache-dir onnxruntime-directml
+    if ($LASTEXITCODE -ne 0) {
+        throw "Windows DirectML 运行时安装失败"
+    }
 }
 python -c "import pathlib, sherpa_onnx; p = pathlib.Path(sherpa_onnx.__file__).parent; raise SystemExit(0 if any(p.rglob('onnxruntime_providers_cuda.dll')) else 1)"
 if ($LASTEXITCODE -ne 0) {
@@ -79,6 +88,7 @@ python -m PyInstaller `
     --hidden-import "websockets.legacy.server" `
     --hidden-import "websockets.legacy.client" `
     --collect-all "sherpa_onnx" `
+    --collect-all "onnxruntime" `
     --collect-data "certifi" `
     --collect-data "tzdata" `
     --collect-data "webview" `

@@ -187,6 +187,7 @@ def default_settings() -> AppSettings:
         "aec3PromptDismissed": False,
         "enableDualChannelSpeakerSplit": True,
         "enablePostSegmentRefinement": False,
+        "enableLocalAsrGpu": True,
         "globalHotwords": [],
         "desktopHotkeys": DesktopHotkeys().wire(),
         "qaSandbox": QaSandboxSettings().wire(),
@@ -286,6 +287,7 @@ class SettingsStore:
             payload.setdefault("aec3PromptDismissed", False)
             payload.setdefault("enableDualChannelSpeakerSplit", True)
             payload.setdefault("enablePostSegmentRefinement", False)
+            payload.setdefault("enableLocalAsrGpu", True)
             payload.setdefault("globalHotwords", [])
             default_hk = DesktopHotkeys().model_dump(mode="json", by_alias=True)
             hotkeys = payload.get("desktopHotkeys")

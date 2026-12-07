@@ -133,9 +133,11 @@ type SseServerFrame<T> =
       totalBytes: number;
       percent: number;
       detail?: string;
+      etaSeconds?: number;
       speedBytesPerSec?: number;
       message?: string;
     }
+  | { type: 'session-created'; session: ClassSessionCard }
   | { type: 'done'; data: T }
   | { type: 'opencode-required' }
   | { type: 'error'; error?: { code?: string; message?: string } };
@@ -221,7 +223,8 @@ async function requestSse<T>(
 async function consumeAudioImportSse(
   response: Response,
   onProgress?: (progress: AudioImportProgress) => void,
-  onOpenCodeRequired?: () => void
+  onOpenCodeRequired?: () => void,
+  onSessionCreated?: (session: ClassSessionCard) => void
 ): Promise<SessionWorkspacePayload> {
   if (!response.ok) {
     let detail = `导入失败 (HTTP ${response.status})`;
@@ -257,7 +260,10 @@ async function consumeAudioImportSse(
         totalBytes: parsed.totalBytes,
         percent: parsed.percent,
         ...(parsed.detail ? { detail: parsed.detail } : {}),
+        ...(typeof parsed.etaSeconds === 'number' ? { etaSeconds: parsed.etaSeconds } : {}),
       });
+    } else if (parsed.type === 'session-created') {
+      onSessionCreated?.(parsed.session);
     } else if (parsed.type === 'opencode-required') {
       onOpenCodeRequired?.();
     } else if (parsed.type === 'done') {
@@ -545,8 +551,9 @@ export const api = {
   async streamExportSessionAudio(
     sessionId: string,
     denoise: boolean,
-    onProgress?: (info: { stage: string; percent: number; message: string }) => void,
-    signal?: AbortSignal
+    onProgress?: (info: { stage: string; percent: number; message: string; etaSeconds?: number }) => void,
+    signal?: AbortSignal,
+    format: 'wav' | 'mp3' | 'm4a' = 'wav'
   ): Promise<AudioExportStreamResult> {
     if (IS_MOCK_MODE) {
       onProgress?.({ stage: 'preparing', percent: 35, message: denoise ? 'Mock 模式生成降噪示例音频...' : 'Mock 模式准备示例录音...' });
@@ -559,18 +566,20 @@ export const api = {
         durationMs: 4000,
         denoised: denoise,
         engine: denoise ? 'spectral-fallback' : 'raw',
+        format: 'wav',
         downloadUrl: '',
       };
     }
     return requestSse<AudioExportStreamResult>(
       `/sessions/${encodeURIComponent(sessionId)}/export-audio/stream`,
-      { denoise },
+      { denoise, format },
       (frame) => {
         if (frame.type === 'progress') {
           onProgress?.({
             stage: frame.stage,
             percent: frame.percent,
             message: frame.message || (denoise ? '正在执行人声降噪...' : '正在导出完整录音...'),
+            ...(typeof frame.etaSeconds === 'number' ? { etaSeconds: frame.etaSeconds } : {}),
           });
         }
       },
@@ -622,8 +631,14 @@ export const api = {
     });
   },
 
-  async uploadMediaExportChunk(jobId: string, chunk: Blob, signal?: AbortSignal): Promise<number> {
-    const resp = await fetch(`${API_BASE_URL}/media-exports/${encodeURIComponent(jobId)}/chunk`, {
+  async uploadMediaExportChunk(
+    jobId: string,
+    chunk: Blob,
+    signal?: AbortSignal,
+    offset?: number
+  ): Promise<number> {
+    const query = typeof offset === 'number' && offset >= 0 ? `?offset=${Math.floor(offset)}` : '';
+    const resp = await fetch(`${API_BASE_URL}/media-exports/${encodeURIComponent(jobId)}/chunk${query}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/octet-stream' },
       body: chunk,
@@ -632,6 +647,39 @@ export const api = {
     if (!resp.ok) throw await responseError(resp);
     const json = (await resp.json()) as { data?: { sizeBytes?: number } };
     return Number(json?.data?.sizeBytes ?? 0);
+  },
+
+  streamMuxExportedVideo(
+    params: {
+      videoJobId: string;
+      audioJobId: string;
+      filename: string;
+      durationMs: number;
+    },
+    onProgress?: (info: { stage: string; percent: number; message: string; etaSeconds?: number }) => void,
+    signal?: AbortSignal
+  ): Promise<{ jobId: string; filename: string; sizeBytes: number; durationMs: number; downloadUrl: string }> {
+    return requestSse<{
+      jobId: string;
+      filename: string;
+      sizeBytes: number;
+      durationMs: number;
+      downloadUrl: string;
+    }>(
+      '/media-exports/mux-video/stream',
+      params,
+      (frame) => {
+        if (frame.type === 'progress') {
+          onProgress?.({
+            stage: frame.stage,
+            percent: frame.percent,
+            message: frame.message || '正在合成音视频轨道...',
+            ...(typeof frame.etaSeconds === 'number' ? { etaSeconds: frame.etaSeconds } : {}),
+          });
+        }
+      },
+      signal
+    );
   },
 
   async deleteMediaExportJob(jobId: string): Promise<void> {
@@ -658,7 +706,8 @@ export const api = {
     options: { fileName: string; title?: string; folderId?: string | null },
     onProgress?: (progress: AudioImportProgress) => void,
     onOpenCodeRequired?: () => void,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    onSessionCreated?: (session: ClassSessionCard) => void
   ): Promise<SessionWorkspacePayload> {
     if (IS_MOCK_MODE) {
       return mockAdapter.streamImportAudio(file, options, onProgress);
@@ -679,7 +728,7 @@ export const api = {
         signal,
       }
     );
-    return consumeAudioImportSse(response, onProgress, onOpenCodeRequired);
+    return consumeAudioImportSse(response, onProgress, onOpenCodeRequired, onSessionCreated);
   },
 
   async streamImportAudioPath(
@@ -692,7 +741,8 @@ export const api = {
     },
     onProgress?: (progress: AudioImportProgress) => void,
     onOpenCodeRequired?: () => void,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    onSessionCreated?: (session: ClassSessionCard) => void
   ): Promise<SessionWorkspacePayload> {
     if (IS_MOCK_MODE) {
       const dummy = new Blob([new Uint8Array(Math.min(1024, options.sizeBytes ?? 1024))]);
@@ -719,7 +769,7 @@ export const api = {
       }),
       signal,
     });
-    return consumeAudioImportSse(response, onProgress, onOpenCodeRequired);
+    return consumeAudioImportSse(response, onProgress, onOpenCodeRequired, onSessionCreated);
   },
 
   patchUtterance(
