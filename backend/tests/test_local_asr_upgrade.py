@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 
 from backend.app.main import create_app
 from backend.app.providers.asr.base import Recognition
-from backend.app.providers.asr.builtin_shell import BuiltinFreeAsrAdapter
+from backend.app.providers.asr.builtin_shell import BuiltinFreeAsrAdapter, segment_pcm_for_batch
 from backend.app.services.builtin_asr import (
     ALL_LOCAL_SPECS,
     BuiltinAsrRuntime,
@@ -386,6 +386,158 @@ class LocalAsrUpgradeTests(unittest.TestCase):
             self.assertTrue((tar_dest_dir / "qwen3-asr-0.6b-int8" / "decoder.int8.onnx").is_file())
             self.assertTrue((tar_dest_dir / "qwen3-asr-0.6b-int8" / "vocab.json").is_file())
             self.assertTrue((tar_dest_dir / "qwen3-asr-0.6b-int8" / ".ready").is_file())
+
+    def test_batch_import_silero_vad_windowing_no_drop_and_real_progress(self):
+        import io as _io
+        import wave as _wave
+        from collections import deque as _deque
+
+        class FakeVad:
+            def __init__(self):
+                self.window_sizes: list[int] = []
+                self.windows_seen = 0
+                self._ready = _deque()
+
+            def accept_waveform(self, samples):
+                self.window_sizes.append(len(samples))
+                self.windows_seen += 1
+                # 每收到 16 个 512-sample 窗口（约 0.512s）就切出 1 段，总计超过旧队列 maxlen=24 上限
+                if self.windows_seen % 16 == 0:
+                    start_sample = (self.windows_seen - 16) * 512
+                    seg_samples = [0.1] * (16 * 512)
+                    self._ready.append(types.SimpleNamespace(samples=seg_samples, start=start_sample))
+
+            def flush(self):
+                pass
+
+            def empty(self):
+                return len(self._ready) == 0
+
+            @property
+            def front(self):
+                return self._ready[0]
+
+            def pop(self):
+                self._ready.popleft()
+
+        app = create_app(self.root, enable_os_hotkeys=False)
+        with TestClient(app, base_url="http://localhost") as client:
+            runtime: BuiltinAsrRuntime = app.state.builtin_asr
+            model_dir = runtime.get_model_dir("sense-voice-small-int8")
+            model_dir.mkdir(parents=True, exist_ok=True)
+            (model_dir / "model.int8.onnx").write_bytes(b"onnx")
+            (model_dir / "tokens.txt").write_text("<blk> 0\n", encoding="utf-8")
+            (model_dir / ".ready").write_text("ok", encoding="utf-8")
+
+            # 生成 30 * 16 * 512 = 245,760 采样点（15.36 秒 @ 16kHz）的 WAV 文件 -> 精确触发 30 段
+            total_samples = 30 * 16 * 512
+            pcm_bytes = b"\x00\x02" * total_samples
+            wav_buf = _io.BytesIO()
+            with _wave.open(wav_buf, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(16000)
+                wf.writeframes(pcm_bytes)
+
+            vad_direct = FakeVad()
+            with patch.object(runtime, "create_vad", return_value=vad_direct):
+                segs = segment_pcm_for_batch(pcm_bytes, runtime)
+            self.assertEqual(len(segs), 30)
+            self.assertTrue(vad_direct.window_sizes and all(sz == 512 for sz in vad_direct.window_sizes))
+
+            vad_stream = FakeVad()
+            decode_idx = 0
+
+            def fake_decode_floats(floats, language="auto", *, model_id=None, hotwords=()):
+                nonlocal decode_idx
+                _ = (floats, language, model_id, hotwords)
+                decode_idx += 1
+                return f"第{decode_idx}句语音内容"
+
+            with (
+                patch.object(runtime, "create_vad", return_value=vad_stream),
+                patch.object(runtime, "get_recognizer", return_value=object()),
+                patch.object(runtime, "decode_floats", side_effect=fake_decode_floats),
+            ):
+                resp = client.post(
+                    "/api/v1/sessions/import-audio?fileName=lecture.wav&title=SileroBatch",
+                    content=wav_buf.getvalue(),
+                )
+            self.assertEqual(resp.status_code, 200)
+            self.assertTrue(vad_stream.window_sizes and all(sz == 512 for sz in vad_stream.window_sizes))
+
+            frames = [
+                json.loads(line[5:].strip())
+                for line in resp.text.splitlines()
+                if line.startswith("data:")
+            ]
+            transcribing_pcts = [
+                f["percent"]
+                for f in frames
+                if f.get("type") == "progress" and f.get("stage") == "transcribing"
+            ]
+            self.assertGreater(len(transcribing_pcts), 10)
+            self.assertEqual(transcribing_pcts[0], 15)
+            self.assertEqual(transcribing_pcts[-1], 85)
+            self.assertEqual(frames[-1]["type"], "done")
+            ws = frames[-1]["data"]
+            utterances = [u for seg in ws["segments"] for u in seg["utterances"]]
+            self.assertEqual(len(utterances), 30)
+            self.assertEqual(utterances[0]["rawText"], "第1句语音内容")
+            self.assertEqual(utterances[-1]["rawText"], "第30句语音内容")
+
+    def test_live_adapter_silero_vad_slices_512_windows(self):
+        from collections import deque as _deque
+
+        class FakeVad:
+            def __init__(self):
+                self.window_sizes: list[int] = []
+                self.speech_chunks = 0
+                self._ready = _deque()
+
+            def accept_waveform(self, samples):
+                self.window_sizes.append(len(samples))
+                self.speech_chunks += 1
+
+            def is_speech_detected(self):
+                return self.speech_chunks > 0
+
+            def flush(self):
+                self._ready.append(types.SimpleNamespace(samples=[0.1] * 8000, start=0))
+
+            def empty(self):
+                return len(self._ready) == 0
+
+            @property
+            def front(self):
+                return self._ready[0]
+
+            def pop(self):
+                self._ready.popleft()
+
+        runtime = BuiltinAsrRuntime(self.root / "live_vad")
+        fake_vad = FakeVad()
+        adapter = BuiltinFreeAsrAdapter(Recognition("zh", False, "auto", True), runtime=runtime)
+
+        async def run_live():
+            with (
+                patch.object(runtime, "require", return_value=None),
+                patch.object(runtime, "get_recognizer", return_value=object()),
+                patch.object(runtime, "create_vad", return_value=fake_vad),
+                patch.object(runtime, "decode_floats", return_value="实时切分句子"),
+            ):
+                await adapter.start()
+                # 500ms = 8000 samples (非 512 整数倍)
+                await adapter.send_audio(b"\x10\x02" * 8000)
+                await adapter.finish()
+                items = [item async for item in adapter.results()]
+            await adapter.close()
+            return items
+
+        items = asyncio.run(run_live())
+        self.assertTrue(fake_vad.window_sizes)
+        self.assertTrue(all(sz == 512 for sz in fake_vad.window_sizes), fake_vad.window_sizes)
+        self.assertEqual([i.text for i in items if i.final], ["实时切分句子"])
 
 
 if __name__ == "__main__":

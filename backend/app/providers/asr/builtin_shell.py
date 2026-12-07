@@ -35,6 +35,140 @@ _HARD_MAX_UTTERANCE_MS = 12_000
 _PARTIAL_MIN_AUDIO_MS = 700
 _PARTIAL_INTERVAL_WALL_S = 0.95
 _SAMPLES_PER_MS = 16
+_VAD_WINDOW_SIZE = 512          # Silero VAD 标准 16kHz 推理窗口（512 采样点 = 32ms）
+
+
+def _to_float_list(floats) -> list[float]:
+    if not len(floats):
+        return []
+    return floats.tolist() if hasattr(floats, "tolist") else list(floats)
+
+
+def _drain_vad_into(
+    vad,
+    out: list[tuple[bytes | None, object | None, int, int]],
+) -> int:
+    """从 VoiceActivityDetector 弹出已完成语音段并写入 out，返回追加段数。"""
+    added = 0
+    while not vad.empty():
+        seg = vad.front
+        raw_samples = seg.samples
+        samples = raw_samples.tolist() if hasattr(raw_samples, "tolist") else list(raw_samples)
+        start_sample = int(getattr(seg, "start", 0))
+        vad.pop()
+        if len(samples) >= _SAMPLES_PER_MS * _MIN_SPEECH_MS:
+            start_ms = max(0, start_sample // _SAMPLES_PER_MS)
+            end_ms = start_ms + (len(samples) // _SAMPLES_PER_MS)
+            out.append((None, samples, start_ms, end_ms))
+            added += 1
+    return added
+
+
+def _segment_pcm_energy(pcm: bytes) -> list[tuple[bytes | None, object | None, int, int]]:
+    """无队列上限的能量门限切句（20ms 步进），供离线批量导入及 VAD 兜底使用。"""
+    segments: list[tuple[bytes | None, object | None, int, int]] = []
+    pre_roll: deque[bytes] = deque(maxlen=_PRE_ROLL_CHUNKS)
+    speech_buf = bytearray()
+    in_speech = False
+    cursor_ms = 0
+    segment_start_ms = 0
+    speech_ms = 0
+    silence_ms = 0
+    step = BYTES_PER_MS * 20
+
+    for pos in range(0, len(pcm), step):
+        chunk = pcm[pos:pos + step]
+        if not chunk:
+            continue
+        chunk_ms = max(1, len(chunk) // BYTES_PER_MS)
+        has_voice = pcm_has_speech(chunk)
+        if not in_speech:
+            if has_voice:
+                in_speech = True
+                pre_bytes = b"".join(pre_roll)
+                pre_roll.clear()
+                pre_ms = len(pre_bytes) // BYTES_PER_MS
+                segment_start_ms = max(0, cursor_ms - pre_ms)
+                speech_buf.clear()
+                speech_buf.extend(pre_bytes)
+                speech_buf.extend(chunk)
+                speech_ms = chunk_ms
+                silence_ms = 0
+            else:
+                pre_roll.append(chunk)
+            cursor_ms += chunk_ms
+            continue
+
+        speech_buf.extend(chunk)
+        cursor_ms += chunk_ms
+        if has_voice:
+            speech_ms += chunk_ms
+            silence_ms = 0
+        else:
+            silence_ms += chunk_ms
+
+        utterance_ms = len(speech_buf) // BYTES_PER_MS
+        should_finalize = (
+            silence_ms >= _ENDPOINT_SILENCE_MS
+            or utterance_ms >= _HARD_MAX_UTTERANCE_MS
+            or (utterance_ms >= _SOFT_MAX_UTTERANCE_MS and silence_ms >= _SOFT_SILENCE_MS)
+        )
+        if should_finalize:
+            end_ms = max(segment_start_ms, cursor_ms - min(silence_ms, _ENDPOINT_SILENCE_MS))
+            if speech_ms >= _MIN_SPEECH_MS and speech_buf:
+                segments.append((bytes(speech_buf), None, segment_start_ms, end_ms))
+            speech_buf.clear()
+            in_speech = False
+            speech_ms = 0
+            silence_ms = 0
+
+    if in_speech and speech_buf and speech_ms >= _MIN_SPEECH_MS:
+        end_ms = max(segment_start_ms, cursor_ms - min(silence_ms, _ENDPOINT_SILENCE_MS))
+        segments.append((bytes(speech_buf), None, segment_start_ms, end_ms))
+    return segments
+
+
+def segment_pcm_for_batch(
+    pcm: bytes,
+    runtime: BuiltinAsrRuntime,
+) -> list[tuple[bytes | None, object | None, int, int]]:
+    """
+    为本地离线音频导入执行无阻塞整段预切分（供 `asyncio.to_thread` 调用）：
+    - 若已下载 Silero VAD，按标准 512-sample 窗口喂入并在每个窗口后即时排空结果，不设队列上限、不丢句；
+    - 否则或异常时自动降级为无上限能量门限切句。
+    """
+    if not pcm:
+        return []
+    create_vad = getattr(runtime, "create_vad", None)
+    if callable(create_vad):
+        try:
+            vad = create_vad(16000)
+        except Exception as exc:
+            logger.warning("Failed initializing Silero VAD for batch import, falling back to energy threshold: %s", exc)
+            vad = None
+        if vad is not None:
+            try:
+                floats = pcm16le_to_floats(pcm)
+                total_samples = len(floats)
+                vad_segments: list[tuple[bytes | None, object | None, int, int]] = []
+                pos = 0
+                while pos + _VAD_WINDOW_SIZE <= total_samples:
+                    vad.accept_waveform(floats[pos:pos + _VAD_WINDOW_SIZE])
+                    _drain_vad_into(vad, vad_segments)
+                    pos += _VAD_WINDOW_SIZE
+                if pos < total_samples:
+                    tail = _to_float_list(floats[pos:])
+                    if len(tail) < _VAD_WINDOW_SIZE:
+                        tail.extend([0.0] * (_VAD_WINDOW_SIZE - len(tail)))
+                    vad.accept_waveform(tail)
+                    _drain_vad_into(vad, vad_segments)
+                vad.flush()
+                _drain_vad_into(vad, vad_segments)
+                if vad_segments:
+                    return vad_segments
+            except Exception as exc:
+                logger.warning("Silero VAD batch segmentation failed, falling back to energy threshold: %s", exc)
+    return _segment_pcm_energy(pcm)
 
 
 class BuiltinFreeAsrAdapter(ASRStreamAdapter):
@@ -59,6 +193,7 @@ class BuiltinFreeAsrAdapter(ASRStreamAdapter):
         self._eof = False
 
         self._vad = None
+        self._vad_tail: list[float] = []
         self._speaker_tracker: LocalSpeakerTracker | None = None
         self.supports_diarization = False
 
@@ -223,26 +358,19 @@ class BuiltinFreeAsrAdapter(ASRStreamAdapter):
             await self._queue.put(None)
 
     def _drain_vad_segments(self) -> bool:
-        emitted = False
         if self._vad is None:
             return False
-        while not self._vad.empty():
-            seg = self._vad.front
-            samples = list(seg.samples) if not hasattr(seg.samples, "__len__") else seg.samples
-            start_sample = int(getattr(seg, "start", 0))
-            self._vad.pop()
-            if len(samples) >= _SAMPLES_PER_MS * _MIN_SPEECH_MS:
-                start_ms = max(0, start_sample // _SAMPLES_PER_MS)
-                end_ms = start_ms + (len(samples) // _SAMPLES_PER_MS)
-                self._final_jobs.append((None, samples, start_ms, end_ms))
-                self._pending_partial = None
-                self._speech_buf.clear()
-                self._speech_ms = 0
-                self._last_partial_text = ""
-                emitted = True
-        if emitted:
-            self._work_event.set()
-        return emitted
+        drained: list[tuple[bytes | None, object | None, int, int]] = []
+        added = _drain_vad_into(self._vad, drained)
+        if added <= 0:
+            return False
+        self._final_jobs.extend(drained)
+        self._pending_partial = None
+        self._speech_buf.clear()
+        self._speech_ms = 0
+        self._last_partial_text = ""
+        self._work_event.set()
+        return True
 
     async def send_audio(self, pcm: bytes):
         if self._closed or not pcm:
@@ -250,10 +378,15 @@ class BuiltinFreeAsrAdapter(ASRStreamAdapter):
         chunk_ms = max(1, len(pcm) // BYTES_PER_MS)
 
         if self._vad is not None:
-            floats = pcm16le_to_floats(pcm)
-            self._vad.accept_waveform(floats)
+            self._vad_tail.extend(_to_float_list(pcm16le_to_floats(pcm)))
+            emitted = False
+            while len(self._vad_tail) >= _VAD_WINDOW_SIZE:
+                window = self._vad_tail[:_VAD_WINDOW_SIZE]
+                del self._vad_tail[:_VAD_WINDOW_SIZE]
+                self._vad.accept_waveform(window)
+                if self._drain_vad_segments():
+                    emitted = True
             self._cursor_ms += chunk_ms
-            emitted = self._drain_vad_segments()
             if self._vad.is_speech_detected():
                 if not self._in_speech:
                     self._in_speech = True
@@ -358,6 +491,11 @@ class BuiltinFreeAsrAdapter(ASRStreamAdapter):
             return
         if self._vad is not None:
             try:
+                if self._vad_tail:
+                    if len(self._vad_tail) < _VAD_WINDOW_SIZE:
+                        self._vad_tail.extend([0.0] * (_VAD_WINDOW_SIZE - len(self._vad_tail)))
+                    self._vad.accept_waveform(self._vad_tail[:_VAD_WINDOW_SIZE])
+                    self._vad_tail.clear()
                 self._vad.flush()
                 self._drain_vad_segments()
             except Exception as exc:
@@ -391,6 +529,7 @@ class BuiltinFreeAsrAdapter(ASRStreamAdapter):
         self._final_jobs.clear()
         self._pending_partial = None
         self._vad = None
+        self._vad_tail.clear()
         self._speaker_tracker = None
         self._work_event.set()
         if self._worker_task is not None:

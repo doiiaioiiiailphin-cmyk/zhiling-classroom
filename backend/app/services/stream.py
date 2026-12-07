@@ -15,6 +15,7 @@ from pydantic import Field, TypeAdapter, ValidationError
 from ..errors import AppError
 from ..providers.asr import build_adapter, recognition_options
 from ..providers.asr.base import BYTES_PER_MS, Transcript, pcm_has_speech
+from ..providers.asr.builtin_shell import segment_pcm_for_batch
 from ..repository import Locks, Repository
 from ..schemas import (
     ASRProvider, AppSettings, ChannelActivityCommand, PartialEvent, RecordingControl, RecordingStart,
@@ -22,7 +23,7 @@ from ..schemas import (
 )
 from ..settings import SettingsStore
 from .audio import AudioArchive, AudioStorage, WebmDecoder, decode_media_to_pcm16k
-from .builtin_asr import BuiltinAsrRuntime, resolve_local_model_id
+from .builtin_asr import BuiltinAsrRuntime, DEFAULT_MODEL_ID, pcm16le_to_floats, resolve_local_model_id
 from .classroom_ai import ClassroomAI, TranscriptPipeline
 
 logger = logging.getLogger(__name__)
@@ -112,6 +113,117 @@ class ClassroomStreams:
         finally:
             lease.release()
 
+    async def _run_batch_pcm_builtin_asr(
+        self,
+        *,
+        session_id: str,
+        pcm: bytes,
+        offset_ms: int,
+        settings: AppSettings,
+        hotwords: list[str],
+        on_chunk_progress=None,
+    ) -> list[str]:
+        config = self.active_asr(settings)
+        options = recognition_options(settings, hotwords)
+        model_id = resolve_local_model_id(config.provider_id, config.selected_model_id)
+        runtime = self.builtin_asr
+        hotwords_tuple = tuple(options.hotwords or ())
+
+        if model_id == DEFAULT_MODEL_ID:
+            runtime.require()
+            await asyncio.to_thread(runtime.get_recognizer, options.language)
+        else:
+            runtime.require(model_id)
+            await asyncio.to_thread(runtime.get_recognizer, options.language, model_id=model_id)
+
+        speaker_tracker = None
+        supports_diarization = False
+        if options.diarization and callable(getattr(runtime, "create_speaker_tracker", None)):
+            try:
+                speaker_tracker = await asyncio.to_thread(
+                    runtime.create_speaker_tracker, options.speaker_mode
+                )
+                supports_diarization = speaker_tracker is not None
+            except Exception as exc:
+                logger.warning("Failed initializing local speaker tracker for batch import: %s", exc)
+
+        segments = await asyncio.to_thread(segment_pcm_for_batch, pcm, runtime)
+        total_segments = len(segments)
+        if total_segments == 0:
+            if on_chunk_progress is not None:
+                await on_chunk_progress(1, 1)
+            return []
+
+        run_id = uuid4().hex
+        saved_utterance_ids: list[str] = []
+        last_final_ms = offset_ms
+        end_cap = offset_ms + (len(pcm) // BYTES_PER_MS)
+
+        for idx, (pcm_payload, float_payload, seg_start_ms, seg_end_ms) in enumerate(segments, start=1):
+            try:
+                if pcm_payload is not None:
+                    if model_id == DEFAULT_MODEL_ID and not hotwords_tuple:
+                        text = await asyncio.to_thread(
+                            runtime.decode_pcm, pcm_payload, options.language
+                        )
+                    else:
+                        text = await asyncio.to_thread(
+                            runtime.decode_pcm,
+                            pcm_payload,
+                            options.language,
+                            model_id=model_id,
+                            hotwords=hotwords_tuple,
+                        )
+                else:
+                    text = await asyncio.to_thread(
+                        runtime.decode_floats,
+                        float_payload,
+                        options.language,
+                        model_id=model_id,
+                        hotwords=hotwords_tuple,
+                    )
+            except Exception as exc:
+                logger.warning("Local ASR batch decode error (%s): %s", model_id, exc)
+                raise AppError(500, "ASR_LOCAL_DECODE_FAILED", "本地语音识别推理异常，请重试") from exc
+
+            clean_text = (text or "").strip()[:16_000]
+            if clean_text:
+                speaker: str | None = None
+                if speaker_tracker is not None:
+                    samples = (
+                        float_payload
+                        if float_payload is not None
+                        else pcm16le_to_floats(pcm_payload or b"")
+                    )
+                    try:
+                        speaker = await asyncio.to_thread(
+                            speaker_tracker.identify, samples, 16000
+                        )
+                    except Exception as exc:
+                        logger.debug("Local speaker identification failed in batch import: %s", exc)
+
+                channel = "default"
+                if options.diarization and supports_diarization and speaker is not None:
+                    channel = sha256(f"{run_id}:{speaker}".encode()).hexdigest()
+
+                start = min(offset_ms + seg_start_ms, end_cap)
+                end = min(end_cap, offset_ms + seg_end_ms)
+                start = max(last_final_ms, start) if end < last_final_ms else start
+                end = max(start, end)
+                last_final_ms = max(last_final_ms, end)
+                async with self.locks.get("transcript:" + session_id):
+                    final, initial = await self.repo.save_final(session_id, channel, clean_text, start, end)
+                    saved_utterance_ids.append(final.utterance.id)
+                    if initial is not None:
+                        await self.publish(session_id, "segments.regrouped", {"segments": [initial.wire()]})
+                    await self.publish(session_id, "utterance.final", final.wire())
+
+            if on_chunk_progress is not None:
+                await on_chunk_progress(idx, total_segments)
+            await asyncio.sleep(0)
+
+        return saved_utterance_ids
+
     async def _run_batch_pcm_through_asr(
         self,
         *,
@@ -123,6 +235,15 @@ class ClassroomStreams:
         on_chunk_progress=None,
     ) -> list[str]:
         config = self.active_asr(settings)
+        if config.protocol == "builtin-free-asr":
+            return await self._run_batch_pcm_builtin_asr(
+                session_id=session_id,
+                pcm=pcm,
+                offset_ms=offset_ms,
+                settings=settings,
+                hotwords=hotwords,
+                on_chunk_progress=on_chunk_progress,
+            )
         options = recognition_options(settings, hotwords)
         adapter = build_adapter(self.client, config, options, builtin_asr=self.builtin_asr)
         run_id = uuid4().hex
@@ -168,8 +289,8 @@ class ClassroomStreams:
                 if on_chunk_progress is not None:
                     await on_chunk_progress(sent_bytes, total_bytes)
                 await asyncio.sleep(0.01)
-            await adapter.finish()
             async with asyncio.timeout(30):
+                await adapter.finish()
                 await reader
         finally:
             if not reader.done():
@@ -271,10 +392,10 @@ class ClassroomStreams:
 
             progress_queue: asyncio.Queue[int] = asyncio.Queue()
 
-            async def report_progress(done_b: int, total_b: int):
+            async def report_progress(done_units: int, total_units: int):
                 nonlocal last_pct
-                pct = 15 + int((done_b / max(1, total_b)) * 65)
-                if pct >= last_pct + 5:
+                pct = min(85, 15 + int((done_units / max(1, total_units)) * 70))
+                if pct > last_pct:
                     last_pct = pct
                     progress_queue.put_nowait(pct)
 
@@ -301,6 +422,15 @@ class ClassroomStreams:
                         }
                     except TimeoutError:
                         pass
+                while not progress_queue.empty():
+                    pct = progress_queue.get_nowait()
+                    yield {
+                        "type": "progress",
+                        "stage": "transcribing",
+                        "downloadedBytes": 0,
+                        "totalBytes": len(pcm),
+                        "percent": pct,
+                    }
                 utt_ids = await asr_task
             finally:
                 if not asr_task.done():
@@ -327,6 +457,14 @@ class ClassroomStreams:
                     await self.pipeline.process_batch(
                         session_id, batch, settings, download_prompt_sent=download_prompt_sent,
                     )
+                    refine_pct = min(98, 88 + int((min(len(substantive), i + len(batch)) / max(1, len(substantive))) * 10))
+                    yield {
+                        "type": "progress",
+                        "stage": "refining",
+                        "downloadedBytes": len(pcm),
+                        "totalBytes": len(pcm),
+                        "percent": refine_pct,
+                    }
 
             final_ws = await self.repo.workspace(session_id, audio_duration_ms=duration_ms)
             yield {"type": "done", "data": final_ws.wire()}
